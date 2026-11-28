@@ -786,7 +786,12 @@ def _clear_screen(*, themed: bool = False) -> None:
             pass
     elif _supports_vt():
         THEME.page_active = themed and THEME.enabled
-        sys.stdout.write(THEME.page_colors() + "\x1b[2J\x1b[H")
+        # ESC[2J alone does not repaint every row: VS Code's terminal turns it
+        # into a scroll that leaves blank rows in their previous background.
+        # Erasing each row afterwards gives the whole page the current colors.
+        rows = shutil.get_terminal_size((84, 24)).lines
+        erase_rows = "".join(f"\x1b[{row};1H\x1b[2K" for row in range(1, rows + 1))
+        sys.stdout.write(THEME.page_colors() + "\x1b[2J" + erase_rows + "\x1b[H")
         sys.stdout.flush()
 
 

@@ -113,8 +113,10 @@ def test_clear_screen_resets_viewport_and_preserves_scrollback(monkeypatch, caps
     monkeypatch.setattr(tui.os, "name", "posix")
     monkeypatch.setattr(tui.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(tui.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: os.terminal_size((80, 3)))
     tui._clear_screen()
-    assert capsys.readouterr().out == "\x1b[2J\x1b[H"
+    # VS Code keeps blank rows' old background on ESC[2J, so each row is erased too.
+    assert capsys.readouterr().out == "\x1b[2J\x1b[1;1H\x1b[2K\x1b[2;1H\x1b[2K\x1b[3;1H\x1b[2K\x1b[H"
 
 
 def test_clear_screen_leaves_redirected_output_plain(monkeypatch, capsys):
@@ -348,7 +350,7 @@ def test_windows_launcher_uses_console_capability_without_host_variable(monkeypa
     assert enable.call_count == (1 if plain else 3)
     restore.assert_called_once()
     output = capsys.readouterr().out
-    assert "\x1b[2J\x1b[H" in output
+    assert "\x1b[2J" in output
     assert "\x1b[1;38;5;" in output
     assert "\x1b7" in output
 
