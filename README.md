@@ -8,7 +8,7 @@
 </picture>
 
 <p align="center">
-The pilot zoo holds <strong>628 models</strong>, <strong>129,623 measured matrix views</strong> and <strong>1,500 lineage records</strong>,<br>
+The current catalog holds <strong>703 models</strong>, <strong>137,626 measured matrix views</strong> and <strong>2,037 lineage records</strong>,<br>
 queried offline without weights or GPUs · <a href="docs/operations/zoo.md#recovery-checkpoint-2026-11-04">Validation status</a>
 </p>
 

@@ -1,6 +1,6 @@
 # Project workflow
 
-This repository supplies collection/evidence/database building for the shared Model Zoo **database and query framework**. Start at ../Zoo-Keeper/steering/README.md; follow WORKFLOW.md, DIRECTIVES.md, DIRECTION.md and CHECKLIST.md there. One doer plus independent reviewer replaces permanent A/B/C tracks. Use main checkouts and conda esd_ind; never read/print .env or credentials, commit/merge/rebase/push, or recreate track worktrees by habit. Preserve scientific evidence. Up to 4 genuinely idle GPUs project-wide; agent jobs ≤100 weight models AND ≤2 hours, larger runs owner-launched. Existing code guidance follows.
+This repository supplies collection/evidence/database building for the shared Model Zoo **database and query framework**. Start at ../Zoo-Keeper/steering/README.md; follow PLAN.md, RULES.md and CHECKLIST.md there. One doer plus independent reviewer replaces permanent A/B/C tracks. Use main checkouts and conda esd_ind; never read/print .env or credentials, commit/merge/rebase/push, or recreate track worktrees by habit. Preserve scientific evidence. Up to 4 genuinely idle GPUs project-wide; agent jobs ≤100 weight models AND ≤2 hours, larger runs owner-launched. Existing code guidance follows.
 
 # Code clarity
 
