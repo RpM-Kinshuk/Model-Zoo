@@ -296,4 +296,4 @@ amortizing scans across later inserts. A recovery/eviction scan remains linear
 scratch for throughput; this adds no cross-node locking guarantee.
 The Nov5 audit measured same-host cross-process locking on the actual NFS4 mount;
 cross-node locking remains unverified. See the
-[gap audit](../../analysis_runs/validation/gap_audit_20261105/REPORT.md).
+gap audit (`analysis_runs/validation/gap_audit_20261105/REPORT.md` in `RpM-Kinshuk/zoo-legacy`).

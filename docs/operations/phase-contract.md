@@ -40,6 +40,8 @@ Phase 1 stops at curation, enrichment, and probe status tracking. It does not pr
 
 Use a run-specific subdirectory under `analysis_runs/phase2/`, for example `analysis_runs/phase2/example_run/`.
 
+`analysis_runs/` is a local working folder; Git ignores it once the owner commits the removal of the old tracked copies (D24). The runs collected through 2026-11-27 (`analysis_runs/phase2/`, `analysis_runs/validation/`) and the original `output/` tree are archived in the private Hugging Face dataset `RpM-Kinshuk/zoo-legacy` (revision `4d84165f0283`). Restore a run into this checkout with `hf download RpM-Kinshuk/zoo-legacy --repo-type dataset --include 'analysis_runs/phase2/<run>/*' --local-dir .`.
+
 ## Scope
 
 - Keep phase 1 outputs in `data/curated/` and `data/manual_audits/` when present.

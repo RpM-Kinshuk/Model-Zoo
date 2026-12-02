@@ -267,7 +267,7 @@ a build queries every model in a large group. Approximate search needs a separat
 candidate-recall policy before it can replace this path at census scale.
 
 Local synthetic timings and exact before/after parity are recorded in the
-[scaling follow-up](../../analysis_runs/validation/scaling_followup_20261105/REPORT.md).
+scaling follow-up (`analysis_runs/validation/scaling_followup_20261105/REPORT.md` in `RpM-Kinshuk/zoo-legacy`).
 
 ## Validation status
 

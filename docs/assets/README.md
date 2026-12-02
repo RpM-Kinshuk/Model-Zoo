@@ -36,7 +36,7 @@ python docs/assets/src/figures.py --only zoo  # one figure, both themes
 
 | Path | Role |
 | --- | --- |
-| `src/figures.py` | One function per figure; data loading from `analysis_runs/phase2` |
+| `src/figures.py` | One function per figure; data loading from `analysis_runs/phase2` (restore it from `RpM-Kinshuk/zoo-legacy` first) |
 | `src/svgkit.py` | Theme tokens, text measurement, shapes, comets, font subsetting and embedding |
 | `src/fonts/` | Renamed subsets of Instrument Serif, DM Mono, STIX Two Text and STIX Two Math, under the [SIL Open Font License](src/fonts/OFL.txt) |
 | `src/icons/` | Hugging Face, PyTorch and NVIDIA marks from [gilbarbara/logos](https://github.com/gilbarbara/logos) (CC0); the names and logos are trademarks of their owners |

@@ -233,3 +233,8 @@ __marimo__/
 
 # Default launcher workspace
 /zoo-data/
+
+# Local run outputs (D24). The runs through 2026-11-27 and the legacy
+# output/ tree are archived in the private dataset RpM-Kinshuk/zoo-legacy.
+/analysis_runs/
+/output/

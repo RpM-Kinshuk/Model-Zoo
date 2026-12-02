@@ -19,5 +19,5 @@ This is the primary human entrypoint for Model-Zoo operations across phases 1 an
 
 - `data/curated/`
 - `data/manual_audits/` if present
-- `analysis_runs/phase2/`
+- `analysis_runs/phase2/` (local working folder; runs through 2026-11-27 are in `RpM-Kinshuk/zoo-legacy`)
 - `esd_experiment/`

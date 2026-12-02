@@ -779,7 +779,7 @@ availability checks even when optimizing overhead.
 
 Implementation controls and historical checks live in
 `analysis_runs/validation/`; collected measurements live in
-`analysis_runs/phase2/`. Keep manifests, outcome/cleanup reports, coverage and saved
+`analysis_runs/phase2/`. Both are local working folders; the runs through 2026-11-27 are archived in `RpM-Kinshuk/zoo-legacy` (see the README's "What a run writes"). Keep manifests, outcome/cleanup reports, coverage and saved
 HDF5 records (with any legacy CSVs); obsolete one-off observers and raw polling
 samples need not accumulate.
 Use the collection catalog to inspect current outcomes
