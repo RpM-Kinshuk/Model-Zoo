@@ -211,8 +211,10 @@ def build_tables(manifests: Path, fingerprints: list[Path], data_root: Path,
         access = manifest["access"]
         if access not in ("granted", "no_access", "metadata_only"):
             raise ValueError(f"Unknown manifest access state: {access}")
-        status = ("partial" if any(reason not in _BENIGN_SKIPS for reason in skip_reasons) else "measured") if fp else (
-            access if access in ("metadata_only", "no_access") else "not_measured")
+        if fp and len(fp.names):
+            status = "partial" if any(reason not in _BENIGN_SKIPS for reason in skip_reasons) else "measured"
+        else:
+            status = access if access in ("metadata_only", "no_access") else "not_measured"
         spectra = None
         if "full_weights" in pair:
             path = pair["full_weights"][0]

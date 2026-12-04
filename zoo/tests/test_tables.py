@@ -181,3 +181,26 @@ def test_skipped_tensors_have_one_home_in_coverage(tables):
     assert len(skipped) and skipped.reason.notna().all()
     measured = tables["coverage"][tables["coverage"].status == "measured"]
     assert measured.reason.isna().all()  # Missing text is null, not "".
+
+
+def test_empty_fingerprint_is_retained_but_not_measured(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from evidence.fingerprint import fingerprint_model
+    from evidence.hub import HubReader
+    from evidence.manifest import build_manifest, write_manifest
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    save_file({"only.bias": torch.ones(4)}, checkpoint / "model.safetensors")
+    manifest = build_manifest(str(checkpoint), "main", HubReader(), None)
+    manifests = tmp_path / "manifests"
+    write_manifest(manifest, manifests)
+    fingerprints = tmp_path / "fingerprints"
+    artifact = fingerprint_model(manifest, HubReader(), "row_blocks", fingerprints, sketch_k=64)
+
+    tables = build_tables(manifests, [fingerprints], tmp_path)
+    row = tables["models"].iloc[0]
+    assert row.row_block_fingerprint == artifact.relative_to(tmp_path).as_posix()
+    assert row.n_views == 0
+    assert row.coverage_status == "not_measured"
