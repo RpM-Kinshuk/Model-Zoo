@@ -68,8 +68,12 @@ the update, rather than claiming the adapter is a full model. MoE defaults to
 eight deterministic experts per layer; use `--all_experts` for all experts.
 Diffusers view names include the component folder to prevent collisions.
 GPTQ, AWQ, bitsandbytes and MLX packed quantization remain recorded gaps.
-GGUF-only repositories contribute recorded model and file metadata. The
-current GGUF scope stops before tensor decoding and fingerprinting.
+With the `gguf` extra installed, Model-Zoo measures the pinned GGUF variant
+and its complete shard set. It decodes packed tensor ranges, preserves GGML
+tensor names and storage types, and writes the native spectra and fingerprint
+files. Supported layouts include dense matrices and verified expert tensors.
+Unsupported encodings, layouts and incomplete shard sets are reported in
+the manifest. GGUF names retain their stored orientation.
 `.bin`/ONNX-only checkpoints provide metadata only; pickle weights are never loaded.
 
 ### Coverage reasons

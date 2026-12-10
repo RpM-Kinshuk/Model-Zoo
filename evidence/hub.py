@@ -271,3 +271,14 @@ class HubReader:
         if any(entry.end > remote.size for entry in entries.values()):
             raise ValueError("Tensor data extends beyond the file size")
         return entries
+
+    def read_gguf_header(self, remote: RemoteFile):
+        from .gguf import read_header
+
+        return read_header(self, remote)
+
+    @staticmethod
+    def gguf_shards(selected, filenames):
+        from .gguf import select_shards
+
+        return select_shards(selected, filenames)

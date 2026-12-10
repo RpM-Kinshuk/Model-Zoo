@@ -107,6 +107,21 @@ def test_hub_gating_values_roundtrip_as_nullable_booleans_without_manifest_chang
     assert _snapshot(manifests) == before
 
 
+def test_metadata_build_retains_raw_license_lists_and_indexes_numeric_labels(tmp_path):
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    manifest = dict(repo_id="org/classifier", revision=SHA1, access="metadata_only",
+                    license=["mit", "apache-2.0"], decision={"labels": {"0": 10, "1": "yes"}}, tensors=[])
+    path = manifests / "classifier.manifest.json"
+    path.write_text(json.dumps(manifest))
+    before = path.read_bytes()
+    out = build_zoo(manifests, [], tmp_path / "zoo", tmp_path)
+    model = open_tables(out)["models"].iloc[0]
+    assert pd.isna(model.license)
+    assert model.labels == {"0": "10", "1": "yes"}
+    assert path.read_bytes() == before
+
+
 def test_selected_input_provenance_excludes_raw_weights_and_is_deterministic(universe, tmp_path, null_dict):
     null_path = tmp_path / "null.json"
     null_path.write_text(json.dumps(null_dict))

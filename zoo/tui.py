@@ -971,7 +971,20 @@ def _main(argv: Sequence[str] | None) -> int:
         "publish": _publish, "build": _build, "deltas": _deltas,
         "search": _query, "scan": _infrastructure,
     }
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Environment\n"
+            "  ZOO_DATA                    Default workspace when --workspace is omitted.\n"
+            "  HF_TOKEN                    Export for authenticated Hugging Face reads, including gated models.\n"
+            "  CUDA_VISIBLE_DEVICES        GPU visibility for Measure and Scan. On Slurm, use the allocation.\n"
+            "  MODEL_ZOO_WORKER_CACHE_ROOT  Optional cache path when model-zoo.json leaves cache unset.\n"
+            "\n"
+            "Prepare writes a pinned models.csv in the selected run folder.\n"
+            "Measure reads that list and writes metrics and evidence in the same run."
+        ),
+    )
     try:
         installed_version = version("model-zoo")
     except PackageNotFoundError:

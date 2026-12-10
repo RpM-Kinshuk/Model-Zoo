@@ -21,6 +21,9 @@ dependencies = [
 [project.scripts]
 model-zoo = "zoo.tui:main"
 
+[project.optional-dependencies]
+gguf = ["gguf==0.18.0"]
+
 [tool.setuptools]
 py-modules = ["measurement_config"]
 

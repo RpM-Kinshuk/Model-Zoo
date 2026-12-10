@@ -29,6 +29,7 @@ from .compatibility import companion_spectra_path, normalize_fingerprint_metadat
 from .block_cache import BlockCache
 from .delta import block_delta, _compute_device
 from .hub import HubReader
+from . import gguf as gguf_weights
 from .safetensors_header import TensorEntry, _DTYPE_BYTES, _numel, decode_plain
 from .sketch import (ROW_BLOCK, SKETCH_K_DEFAULT, SKETCH_K_MAX, SKETCH_SEED,
                      row_block_bounds, two_sided_sketch)
@@ -94,9 +95,12 @@ def _entries(manifest):
     entries = {}
     for record in manifest["tensors"]:
         entry = TensorEntry(**{key: record[key] for key in ("name", "dtype", "shape", "file", "start", "end")})
+        kind = record.get("ggml_type") if manifest.get("weight_format") == "gguf" else None
+        expected_bytes = (_numel(entry.shape) * _DTYPE_BYTES.get(entry.dtype, 0) if kind is None
+                          else gguf_weights.packed_size(entry.shape, kind))
         if (entry.dtype not in _DTYPE_BYTES or type(entry.start) is not int
                 or type(entry.end) is not int or entry.start < 0
-                or entry.end - entry.start != _numel(entry.shape) * _DTYPE_BYTES[entry.dtype]):
+                or entry.end - entry.start != expected_bytes):
             raise ValueError("Invalid manifest tensor bounds or dtype")
         if entry.name in entries:
             raise ValueError("Duplicate manifest tensor identity")
@@ -121,34 +125,52 @@ class _Sources:
         self.source = _source(manifest)
         self.bytes_read = self.range_reads = 0
         self.lock = Lock()
+        self.ggml_types = {}
+        self.gguf_shards = {}
+        self.verified_shards = set()
+        if manifest.get("weight_format") == "gguf" and self.entries:
+            self.ggml_types = {record["name"]: record["ggml_type"] for record in manifest["tensors"]}
+            self.gguf_shards = {shard["filename"]: shard for shard in manifest["gguf"]["shards"]}
+
+    def _size(self, shape, dtype, kind):
+        return math.prod(shape) * _DTYPE_BYTES[dtype] if kind is None else gguf_weights.packed_size(shape, kind)
 
     def fetch(self, requests):
         resolved = []
         for name, shape, expert, rows in requests:
             entry = self.entries[name]
+            kind = self.ggml_types.get(name)
             # shape is the source after leading singleton/expert axes are removed.
-            size = math.prod(shape) * _DTYPE_BYTES[entry.dtype]
+            size = self._size(shape, entry.dtype, kind)
             start = entry.start + (expert * size if expert is not None else 0)
             selected_shape = tuple(shape)
             if rows is not None:
                 first, last, step = rows.indices(shape[0])
                 if step != 1 or last < first:
                     raise ValueError("Expected contiguous source rows")
-                stride = math.prod(shape[1:]) * _DTYPE_BYTES[entry.dtype]
+                stride = self._size((1, *shape[1:]), entry.dtype, kind)
                 start += first * stride
                 size = (last - first) * stride
                 selected_shape = (last - first, *shape[1:])
             if not entry.start <= start <= start + size <= entry.end:
                 raise ValueError("View read escapes its tensor")
             remote = self.reader.resolve(self.source, entry.file, self.manifest["revision"])
-            resolved.append((remote, start, start + size, entry.dtype, selected_shape))
+            if kind is not None:
+                with self.lock:
+                    if entry.file not in self.verified_shards:
+                        self.bytes_read += gguf_weights.verify_shard(self.reader, remote, self.gguf_shards[entry.file])
+                        self.range_reads += 1
+                        self.verified_shards.add(entry.file)
+            resolved.append((remote, start, start + size, entry.dtype, selected_shape, kind))
 
         def read(args):
-            remote, start, end, dtype, shape = args
+            remote, start, end, dtype, shape, kind = args
             raw = self.reader.read(remote, start, end)
             with self.lock:
                 self.bytes_read += len(raw)
                 self.range_reads += 1
+            if kind is not None and dtype not in ("I8", "U8"):
+                return gguf_weights.decode(raw, kind, shape)
             return decode_plain(raw, dtype, shape) if dtype not in ("I8", "U8") else torch.frombuffer(bytearray(raw), dtype=torch.int8 if dtype == "I8" else torch.uint8).reshape(shape)
 
         return list(self.pool.map(read, resolved))
@@ -411,6 +433,7 @@ class _Spectra:
         self.handle = h5py.File(self.temporary, "w")
         self.layers = self.handle.create_group("layers")
         self.eigs = None  # Created by the first streaming record or the batch write.
+        self.tiled_qr_views = []
         self.config = dict(measurement) if measurement is not None else measurement_config(SimpleNamespace(analysis_source="checkpoint"))
         self.handle.attrs.update(format_version=FORMAT_VERSION, numerics_version=NUMERICS_VERSION,
                                  measurement_config_json=json.dumps(self.config, sort_keys=True),
@@ -426,6 +449,8 @@ class _Spectra:
             raise ValueError(f"No collector spectrum for view {name}")
         if result.get("compute_device") != str(self.compute_device):
             raise ValueError("Collector spectrum used an unexpected compute device")
+        if result.pop("spectrum_solver", None) == "tiled_qr":
+            self.tiled_qr_views.append(name)
         self.add_result(name, result)
 
     def _streaming_datasets(self):
@@ -492,6 +517,8 @@ class _Spectra:
             # A published file always has the two record datasets readers open.
             self.layers.create_dataset("longname", (0,), dtype=h5py.string_dtype())
             self.eigs = self.handle.create_dataset("eigs", (0,), dtype=_EIGS_DTYPE)
+        if publish and self.tiled_qr_views:
+            self.handle.attrs["tiled_qr_views_json"] = json.dumps(self.tiled_qr_views)
         self.handle.close()
         if publish:
             os.replace(self.temporary, self.path)
@@ -499,10 +526,13 @@ class _Spectra:
 
 
 def _metadata(identity, parent, k, height, stats, elapsed):
-    return dict(repo_id=identity["repo_id"], revision=identity["revision"],
+    metadata = dict(repo_id=identity["repo_id"], revision=identity["revision"],
                 parent={key: parent[key] for key in ("repo_id", "revision")} if parent else None,
                 sketch_k=k, sketch_seed=SKETCH_SEED, row_block=height,
                 evidence_version=EVIDENCE_VERSION, elapsed_seconds=elapsed, **stats)
+    if layout := identity.get("gguf", {}).get("layout_sha256"):
+        metadata["gguf_layout"] = {"sha256": layout}
+    return metadata
 
 
 def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cache,
@@ -527,7 +557,12 @@ def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cac
                     yield view.name, height, other, bounds
 
     def estimate(group):
-        total = sum(sources.entries[name].end-sources.entries[name].start for name in group[0].sources)
+        total = 0
+        for name in group[0].sources:
+            entry = sources.entries[name]
+            total += entry.end - entry.start
+            if name in sources.ggml_types:
+                total += _numel(entry.shape) * _DTYPE_BYTES[entry.dtype]
         for _, _, other, bounds in parent_requests(group):
             entry = parent_sources.entries[other.sources[0]]
             plain = other.decode == "plain" and other.geometry != "lora_product"
@@ -688,6 +723,9 @@ def fingerprint_model(manifest: dict, reader: HubReader, tier: str, out_dir: Pat
         with ThreadPoolExecutor(max_workers=read_threads) as pool:
             sources = _Sources(manifest, reader, pool)
             views, coverage = _plan_nonempty_views(sources.entries, manifest.get("config", {}), manifest.get("adapter_config"), all_experts)
+            for record in coverage:
+                if record["name"] in sources.ggml_types:
+                    record["decode"] = "gguf_" + gguf_weights.storage_dtype(sources.ggml_types[record["name"]]).lower()
             parent_sources, parent_views = None, {}
             if parent is not None:
                 parent_sources = _Sources(parent, reader, pool)

@@ -12,6 +12,21 @@ from evidence.hub import HubReader
 from evidence.sketch import sketch_cosine
 
 
+@pytest.mark.parametrize("transpose", [False, True])
+def test_tiled_qr_preserves_full_rectangular_spectrum(transpose):
+    from net_esd.core import _tiled_svdvals
+
+    generator = torch.Generator().manual_seed(7)
+    tall = torch.randn(363, 32, generator=generator, dtype=torch.float64)
+    tall *= torch.logspace(0, -10, 32, dtype=torch.float64)
+    tall[:, -1] = 0
+    matrix = tall.T if transpose else tall
+    expected = torch.linalg.svdvals(matrix)
+    actual = _tiled_svdvals(matrix, torch.device("cpu"), torch.float64, 69)
+    assert actual.shape == (32,)
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-15)
+
+
 def test_row_blocks_reads_only_blocks_and_records_skips(local_manifest, tmp_path):
     fp = load_fingerprint(fingerprint_model(local_manifest, HubReader(), "row_blocks", tmp_path))
     assert "model.norm.weight" not in fp.names and fp.sketch.shape[1:] == (64, 64)

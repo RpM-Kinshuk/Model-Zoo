@@ -126,6 +126,8 @@ def _complete(path, manifest, tier, k, height=ROW_BLOCK, parent=None, *, delta_b
         expected = dict(repo_id=manifest["repo_id"], revision=manifest["revision"], tier=tier,
                         sketch_k=k, row_block=height, sketch_seed=SKETCH_SEED, parent=parent,
                         evidence_version=EVIDENCE_VERSION)
+        if layout := manifest.get("gguf", {}).get("layout_sha256"):
+            expected["gguf_layout"] = {"sha256": layout}
         if parent:
             should_compute = full_delta if tier == "full_weights" else height in delta_blocks
             if should_compute and "not_computed" in fp.delta["status"]:
@@ -453,6 +455,9 @@ def _retry_revision(manifest, row):
 
 def _batch_with_retry(job):
     row, manifest, options, manifests = job
+    if options["progress_dir"]:
+        marker = options["progress_dir"] / _artifact(manifest, Path(options["out"]), options["tier"]).name
+        marker.touch()
     if options.get("retry_manifest"):
         try:
             manifest = _make_manifest(row["repo_id"], _retry_revision(manifest, row), _READER, _API)
@@ -579,6 +584,7 @@ def _parser():
             command.add_argument("--no-parent_cache", action="store_true")
             command.add_argument("--parent_cache_max_gib", type=float, default=64)
             command.add_argument("--cache_models", type=Path)
+            command.add_argument("--progress-dir", type=Path, help="Record which pinned models started in this batch")
     return parser
 
 

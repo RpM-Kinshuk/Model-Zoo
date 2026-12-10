@@ -187,6 +187,16 @@ def test_lora_runtime_alpha_mlx_and_patterns_values():
     assert v[0].scale == 4.
 
 
+@pytest.mark.parametrize("field", ["rank_pattern", "alpha_pattern"])
+def test_null_lora_pattern_uses_default_scale(field):
+    entries = E(**{
+        "m.lora_A.weight": ("F32", (2, 8)),
+        "m.lora_B.weight": ("F32", (8, 2)),
+    })
+    views, _ = plan_views(entries, {}, {"r": 2, "lora_alpha": 8, field: None})
+    assert views[0].scale == 4.0
+
+
 def test_plain_heads_convs_and_component_values():
     entries = E(**{"score.weight": ("F32", (1, 8)), "unet.down_blocks.1.conv.weight": ("F32", (2, 4, 3))})
     v, _ = plan_views(entries, {})

@@ -226,12 +226,18 @@ def build_tables(manifests: Path, fingerprints: list[Path], data_root: Path,
                     spectrum_path = path.parent / "esd/metrics.h5"
             spectra = _relative(spectrum_path, root)
         config, decision = manifest.get("config", {}), manifest.get("decision", {})
+        declared_license = manifest.get("license")
+        labels = decision.get("labels")
+        if isinstance(labels, dict):
+            labels = {key: str(value) if type(value) is int else value for key, value in labels.items()}
         shapes = [tuple(shape) for shape in fp.shape] if fp else []
         model_rows.append(dict(model_key=key, repo_id=manifest["repo_id"], revision=manifest["revision"],
             access=access, weight_format=manifest.get("weight_format"), is_adapter=manifest.get("is_adapter", False),
-            license=manifest.get("license"), gated=_gated(manifest.get("gated", False)), declared_bases=manifest.get("declared_bases", []),
+            license=declared_license if isinstance(declared_license, str) else None,
+            gated=_gated(manifest.get("gated", False)), declared_bases=manifest.get("declared_bases", []),
             base_model_relation=manifest.get("base_model_relation"), architecture=config.get("model_type") or manifest.get("gguf", {}).get("architecture"),
-            **{field: decision.get(field) for field in ("is_decision", "system_one", "decision_type", "num_labels", "labels")},
+            **{field: decision.get(field) for field in ("is_decision", "system_one", "decision_type", "num_labels")},
+            labels=labels,
             arch_signature=arch_signature(config, shapes), n_views=len(fp.names) if fp else 0,
             **_frame_values(frame_rows, manifest["repo_id"], manifest["revision"]),
             dup_group=key, row_block_fingerprint=pair["row_blocks"][1] if "row_blocks" in pair else None,
@@ -258,7 +264,12 @@ def build_tables(manifests: Path, fingerprints: list[Path], data_root: Path,
     groups = duplicate_groups(views)
     for row in model_rows:
         row["dup_group"] = groups.get(row["model_key"], row["model_key"])
-    return dict(models=_rows(model_rows, MODELS_COLUMNS, ["model_key"]), views=views,
+    models = _rows(model_rows, MODELS_COLUMNS, ["model_key"])
+    # Missing artifact paths must remain None even when pandas infers a string dtype.
+    for field in ("row_block_fingerprint", "full_weight_fingerprint", "full_weight_spectra"):
+        values = models[field].astype(object)
+        models[field] = values.where(values.notna(), None)
+    return dict(models=models, views=views,
                 coverage=_rows(coverage_rows, COVERAGE_COLUMNS, ["model_key", "tensor_name"]),
                 scores=_score_tables(score_tables, records), predictions=empty_table(PREDICTIONS_COLUMNS))
 

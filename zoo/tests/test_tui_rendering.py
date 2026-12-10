@@ -359,6 +359,7 @@ def test_windows_launcher_uses_console_capability_without_host_variable(monkeypa
 def test_workflow_uses_the_chosen_canvas_and_restores_default_styles(
     monkeypatch, capsys, palette, background, foreground
 ):
+    monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setattr(tui.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(tui.sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(tui, "_supports_vt", lambda: True)

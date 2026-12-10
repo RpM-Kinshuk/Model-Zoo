@@ -14,6 +14,29 @@ from .utils import matrix_rank_torch, matrix_entropy_torch
 _KS_CHUNK_SIZE = 64
 
 
+def _tiled_svdvals(weight, device, dtype, tile_rows):
+    """Reduce a rectangular matrix by tiled Householder QR before SVD."""
+    tall = weight if weight.shape[0] >= weight.shape[1] else weight.mH
+    triangular = None
+    for rows in tall.split(tile_rows, dim=0):
+        tile = rows.to(device=device, dtype=dtype).contiguous()
+        reduced = torch.linalg.qr(tile, mode="r").R
+        if triangular is None:
+            triangular = reduced
+        else:
+            triangular = torch.linalg.qr(torch.cat((triangular, reduced)), mode="r").R
+    return _svdvals_for_measurement(triangular)
+
+
+def _spectrum_tile_rows(weight, device, dtype):
+    tall, width = sorted(weight.shape, reverse=True)
+    free, _ = torch.cuda.mem_get_info(device)
+    element_bytes = torch.finfo(dtype).bits // 8
+    # Allow space for transfer, QR workspace and the accumulated triangular factors.
+    rows = free // (8 * element_bytes * width)
+    return rows if 2 * width <= rows < tall else 0
+
+
 def _fit_tail_chunk(eigs: torch.Tensor, starts: torch.Tensor):
     """Pareto MLE and full KS for a small batch of cutoffs, in float64.
 
@@ -74,26 +97,26 @@ def compute_esd_for_weight(
         device = torch.device(f"cuda:{device_id}") if use_cuda else (
             weight_t.device if weight_t.device.type != 'cpu' else torch.device('cpu')
         )
-        if device.type.startswith('cuda') and weight_t.device.type == 'cpu':
-            # Pinned host memory can accelerate H2D transfers when non_blocking=True
-            matrix = weight_t.pin_memory().to(device=device, dtype=dtype, non_blocking=True)
+        tile_rows = (_spectrum_tile_rows(weight_t, device, dtype)
+                     if use_svd and device.type == "cuda" and weight_t.ndim == 2 and weight_t.numel() else 0)
+        if tile_rows:
+            eigs = _tiled_svdvals(weight_t, device, dtype, tile_rows).square()
         else:
-            matrix = weight_t.to(device=device, dtype=dtype, non_blocking=True)
-        matrix = matrix.contiguous()
+            if device.type == 'cuda' and weight_t.device.type == 'cpu':
+                matrix = weight_t.pin_memory().to(device=device, dtype=dtype, non_blocking=True)
+            else:
+                matrix = weight_t.to(device=device, dtype=dtype, non_blocking=True)
+            matrix = matrix.contiguous()
 
-        # Standard Conv1d/2d/3d layouts are (out, in/groups, *spatial_kernel).
-        # Pool one (out, in/groups) matrix per spatial location, retaining the
-        # existing Conv2d normalization. Do not mutate a caller-owned tensor.
-        if matrix.ndim in (3, 4, 5):
-            out_channels, in_channels = matrix.shape[0], matrix.shape[1]
-            spatial_axes = tuple(range(2, matrix.ndim))
-            matrix = matrix.permute(*spatial_axes, 0, 1).contiguous().reshape(
-                math.prod(weight_t.shape[2:]), out_channels, in_channels,
-            )
-            matrix = matrix * math.sqrt(conv_norm)
-
-        # Single in-flight op per GPU is enforced by per-GPU workers.
-        eigs = squared_singular_values(matrix, use_svd)
+            # Pool convolution spectra over the spatial slices with existing normalization.
+            if matrix.ndim in (3, 4, 5):
+                out_channels, in_channels = matrix.shape[0], matrix.shape[1]
+                spatial_axes = tuple(range(2, matrix.ndim))
+                matrix = matrix.permute(*spatial_axes, 0, 1).contiguous().reshape(
+                    math.prod(weight_t.shape[2:]), out_channels, in_channels,
+                )
+                matrix = matrix * math.sqrt(conv_norm)
+            eigs = squared_singular_values(matrix, use_svd)
         if eigs.numel() == 0:
             return None
         if not torch.isfinite(eigs).all():
@@ -181,7 +204,7 @@ def compute_esd_for_weight(
         if math.isfinite(final_alpha):
             log_alpha_norm = torch.logsumexp(final_alpha * log_fit_eigs, dim=0).item() / math.log(10)
 
-        return {
+        result = {
             'D': final_D, 'M': weight_t.shape[0], 'N': weight_t.shape[1],
             'alpha': final_alpha, 'longname': name, 'compute_device': str(device),
             'alpha_weighted': final_alpha * math.log10(spectral_norm) if spectral_norm > 0 else math.nan,
@@ -205,6 +228,9 @@ def compute_esd_for_weight(
             'weight_layout': layouts[weight_t.ndim],
             'params': params, 'eigs': eigs.detach().cpu().numpy() if save_eigs else None,
         }
+        if tile_rows:
+            result["spectrum_solver"] = "tiled_qr"
+        return result
 
 
 def _svdvals_for_measurement(matrix: torch.Tensor) -> torch.Tensor:

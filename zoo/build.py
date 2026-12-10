@@ -31,7 +31,7 @@ from .schema import (COVERAGE_COLUMNS, LINEAGE_COLUMNS, MODELS_COLUMNS,
                      PREDICTIONS_COLUMNS, SCORES_COLUMNS, VIEWS_COLUMNS, LAYERS_COLUMNS, empty_table)
 from .tables import _fingerprint_files, build_tables, duplicate_groups, load_manifests, pair_delta_files
 from .publish import package_inputs, current_conventions_id
-from .layers import build_layers
+from .layers import build_direct_layers, build_layers
 from .collection import write_collection_receipt
 from .scores import (_canonical_scores, check_score_sources, prepare_score_inputs,
                      score_source_paths, write_score_sources)
@@ -246,7 +246,8 @@ def build_zoo(manifests: Path | None = None, fingerprints: list[Path] | None = N
             shutil.copyfile(config, stage / "score-configuration.json")
         tables = build_tables(manifests, fingerprints, root, frame=frame, score_tables=score_tables,
                               loaded_manifests=loaded_manifests)
-        tables["layers"] = build_layers(selected_packages)
+        tables["layers"] = (build_layers(selected_packages) if package_mode
+                            else build_direct_layers(tables["models"], tables["views"], root))
         for relative in tables["models"].full_weight_spectra:
             if relative:
                 path = (root / relative).resolve()

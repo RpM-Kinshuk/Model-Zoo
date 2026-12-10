@@ -13,6 +13,7 @@ import tempfile
 from measurement_config import is_commit_sha, safe_filename
 
 from . import EVIDENCE_VERSION
+from . import gguf as gguf_weights
 from .hub import AccessDenied, HubReader, OfflineError
 from .source_metadata import (SourceManifest, SourceMetadataCapture, bind_source_identity,
                               source_metadata_path, write_source_metadata)
@@ -258,8 +259,45 @@ def _decision(config, tags, counts):
                 num_labels=num, labels=dict(sorted(labels.items(), key=lambda item: str(item[0]))[:64]))
 
 
+def _gguf_entries(manifest, reader, source, revision, selected, by_name):
+    shards = reader.gguf_shards(selected, by_name)
+    entries, kinds, sealed, headers = {}, {}, [], []
+    for filename in shards:
+        remote = reader.resolve(source, filename, revision)
+        header, types, metadata, seal = reader.read_gguf_header(remote)
+        if entries.keys() & header.keys():
+            raise gguf_weights.GGUFError("duplicate_tensor_in_split")
+        entries.update(header)
+        kinds.update(types)
+        headers.append((filename, metadata, len(header)))
+        sealed.append(dict(by_name[filename], **seal, size=remote.size))
+    gguf_weights.check_split(headers)
+    first_metadata = headers[0][1]
+    arch = first_metadata.get("general.architecture")
+    if isinstance(arch, str):
+        manifest["gguf"]["architecture"] = arch
+        experts = first_metadata.get(f"{arch}.expert_count")
+        if type(experts) is int and experts > 1:
+            manifest["config"]["num_experts"] = experts
+    for entry in entries.values():
+        if len(entry.shape) <= 2:
+            continue
+        expert = (len(entry.shape) == 3
+                  and re.fullmatch(r"blk\.\d+\.ffn_(gate|up|down)_exps\.weight", entry.name)
+                  and entry.shape[0] == manifest["config"].get("num_experts"))
+        if not expert:
+            raise gguf_weights.GGUFError("unsupported_higher_rank_layout")
+        manifest["config"]["gguf_tensor_order"] = True
+    identity = hashlib.sha256(json.dumps(sealed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    manifest["gguf"].update(layout_status="supported", layout_sha256=identity, shards=sealed)
+    manifest["files"] = [by_name[filename] for filename in shards]
+    manifest["skipped_files"].extend(dict(filename=name, reason="other_gguf_variant")
+                                     for name in selected if name.endswith(".gguf") and name not in shards)
+    return entries, kinds
+
+
 def build_manifest(repo_id: str, revision: str, reader: HubReader, api) -> dict:
-    """Inspect selected safetensors headers and free metadata at a pinned input."""
+    """Inspect selected safetensors or GGUF headers and metadata at a pinned input."""
     source = str(repo_id)
     root = Path(source)
     local = root.is_dir()
@@ -339,7 +377,7 @@ def build_manifest(repo_id: str, revision: str, reader: HubReader, api) -> dict:
         # weight-header reads. Already fetched API/config bytes are reused.
         capture.capture_files(reader, source, revision, files)
         # The index, rather than a filename heuristic, defines which shards belong.
-        indexes = _select_indexes(names)
+        indexes = _select_indexes(names) if manifest["weight_format"] != "gguf" else []
         indexed = set()
         indexed_folders = set()
         for index in sorted(indexes):
@@ -374,7 +412,12 @@ def build_manifest(repo_id: str, revision: str, reader: HubReader, api) -> dict:
             selected.sort()
             skipped.sort(key=lambda item: item["filename"])
             manifest["files"] = [by_name[name] for name in selected]
-        entries = {}
+        entries, ggml_types = {}, {}
+        if manifest["weight_format"] == "gguf":
+            try:
+                entries, ggml_types = _gguf_entries(manifest, reader, source, revision, selected, by_name)
+            except gguf_weights.GGUFError as error:
+                manifest["gguf"]["layout_status"] = str(error)
         for name in selected:
             if not name.endswith(".safetensors"):
                 continue
@@ -397,11 +440,16 @@ def build_manifest(repo_id: str, revision: str, reader: HubReader, api) -> dict:
         counts = Counter()
         coverage_by_name = {item["name"]: item for item in coverage}
         for name, entry in sorted(entries.items()):
-            counts[entry.dtype] += math.prod(entry.shape)
-            manifest["tensors"].append({**asdict(entry), **coverage_by_name[name]})
+            tensor = {**asdict(entry), **coverage_by_name[name]}
+            storage_dtype = entry.dtype
+            if name in ggml_types:
+                tensor["ggml_type"] = ggml_types[name]
+                storage_dtype = gguf_weights.storage_dtype(ggml_types[name])
+            counts[storage_dtype] += math.prod(entry.shape)
+            manifest["tensors"].append(tensor)
         manifest["params_by_dtype"] = dict(sorted(counts.items()))
         manifest["decision"] = _decision(config, tags, manifest["view_counts"])
-        if manifest["weight_format"] == "safetensors":
+        if manifest["weight_format"] == "safetensors" or ggml_types:
             manifest["access"] = "granted"
     except AccessDenied:
         manifest["access"] = "no_access"

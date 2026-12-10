@@ -104,13 +104,15 @@ def _representation(name, entries, config):
 
 def _expert_transpose(name, shape, config):
     hidden = config.get("hidden_size")
-    if hidden is None or len(shape) != 2:
+    if config.get("gguf_tensor_order") or hidden is None or len(shape) != 2:
         return False
     down = bool(re.search(r"(?:down_proj|\.w2)(?:\.|_|$)", name))
     return (shape[1] == hidden and shape[0] != hidden) if down else (shape[0] == hidden and shape[1] != hidden)
 
 
 def _pattern_value(patterns, module, default):
+    if patterns is None:
+        return default
     for key, value in patterns.items():
         if module == key or re.search(r"(?:^|\.)" + key + "$", module):
             return value
