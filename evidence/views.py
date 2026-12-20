@@ -1,6 +1,7 @@
 """Plan measurable matrix views and decode their stored representations."""
 
 from dataclasses import dataclass, replace
+import json
 import math
 from pathlib import PurePosixPath
 import re
@@ -110,9 +111,20 @@ def _expert_transpose(name, shape, config):
     return (shape[1] == hidden and shape[0] != hidden) if down else (shape[0] == hidden and shape[1] != hidden)
 
 
-def _pattern_value(patterns, module, default):
+def _lora_pattern(patterns):
     if patterns is None:
-        return default
+        return {}
+    if isinstance(patterns, str):
+        try:
+            patterns = json.loads(patterns)
+        except (ValueError, RecursionError) as error:
+            raise ValueError("LoRA pattern must be a JSON object") from error
+    if not isinstance(patterns, dict):
+        raise ValueError("LoRA pattern must be a JSON object")
+    return patterns
+
+
+def _pattern_value(patterns, module, default):
     for key, value in patterns.items():
         if module == key or re.search(r"(?:^|\.)" + key + "$", module):
             return value
@@ -131,6 +143,8 @@ def plan_views(entries: dict[str, TensorEntry], config: dict, adapter_config: di
             poisoned.add(name.rpartition(".")[0])
     views, coverage, factors = [], {}, {}
     embedded_bases = set()
+    cfg = adapter_config or {}
+    rank_pattern = alpha_pattern = None
     for name in sorted(entries):
         for down, up in _LORA_PAIRS:
             if re.search(r"(?:^|[./])" + re.escape(down) + r"(?:\.|$)", name):
@@ -141,11 +155,17 @@ def plan_views(entries: dict[str, TensorEntry], config: dict, adapter_config: di
                 if len(a.shape) < 2 or len(b.shape) < 2:
                     continue
                 module = name.split(down)[0].rstrip(".")
-                cfg = adapter_config or {}
+                if rank_pattern is None:
+                    rank_pattern = _lora_pattern(cfg.get("rank_pattern"))
+                    alpha_pattern = _lora_pattern(cfg.get("alpha_pattern"))
                 mlx = down == "lora_a"
                 rank = a.shape[1] if mlx else a.shape[0]
-                rank = _pattern_value(cfg.get("rank_pattern", {}), module, cfg.get("r", rank))
-                alpha = _pattern_value(cfg.get("alpha_pattern", {}), module, cfg.get("lora_alpha", rank))
+                rank = _pattern_value(rank_pattern, module, cfg.get("r", rank))
+                if isinstance(rank, str):
+                    rank = int(rank)
+                    if rank <= 0:
+                        raise ValueError("LoRA rank must be positive")
+                alpha = _pattern_value(alpha_pattern, module, cfg.get("lora_alpha", rank))
                 scale = float(alpha) / (math.sqrt(rank) if cfg.get("use_rslora") else rank)
                 sources = (name, partner)
                 reason = ""

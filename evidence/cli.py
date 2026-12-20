@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import csv
 import json
 import multiprocessing
@@ -260,7 +261,9 @@ def _batch_job(job):
                                      cache_self=options["cache_self"],
                                      all_experts=options["all_experts"],
                                      also_row_block_sizes=tuple(options["also_row_block_sizes"]),
-                                     compute_device=_DEVICE or options.get("compute_device", "cpu"))
+                                     compute_device=_DEVICE or options.get("compute_device", "cpu"),
+                                     spectrum_devices=tuple(options["devices"][:options["spectrum_gpus"]])
+                                     if options["spectrum_gpus"] > 1 else ())
         fp = load_fingerprint(path)
         result = _record(row, "batch", _READER, started, before)
         result.update(status="skipped" if complete else "complete", reason="already_complete" if complete else "",
@@ -576,6 +579,8 @@ def _parser():
             command.add_argument("--sketch_k", default="auto")
             command.add_argument("--all_experts", action=argparse.BooleanOptionalAction, default="auto")
             command.add_argument("--compute_device", default="auto", help="Spectrum and parent-delta device: cpu or cuda:<index>")
+            command.add_argument("--spectrum-gpus", type=int, choices=(1, 2, 4), default=1,
+                                 help="Use this many CUDA devices for independent full-spectrum views of one model")
             command.add_argument("--also_row_block_sizes", default=None)
             command.add_argument("--delta_blocks", default="256")
             command.add_argument("--full_delta", action="store_true")
@@ -588,12 +593,16 @@ def _parser():
     return parser
 
 
-def main(argv: list[str], *, reader_factory=None, api=None) -> int:
+def main(argv: list[str], *, reader_factory=None, api=None, raise_worker_loss=False) -> int:
     try:
         args = _parser().parse_args(argv)
         if args.command in ("manifest", "batch"):
             args.devices, args.workers = _execution_policy(getattr(args, "compute_device", "cpu"), args.workers)
             if args.command == "batch":
+                if args.spectrum_gpus > 1 and (args.tier != "full_weights" or args.workers != 1
+                                               or len(args.devices) < args.spectrum_gpus
+                                               or not args.devices[0].startswith("cuda:")):
+                    raise ValueError("Grouped spectra require one model worker and enough visible CUDA devices")
                 raw = args.also_row_block_sizes
                 if raw is None:
                     raw = "128,256,512" if args.tier == "full_weights" else "none"
@@ -631,6 +640,8 @@ def main(argv: list[str], *, reader_factory=None, api=None) -> int:
     except SystemExit as exc:
         return int(exc.code)
     except Exception as exc:
+        if raise_worker_loss and isinstance(exc, BrokenProcessPool):
+            raise
         print(json.dumps({"error": _message(exc)}, sort_keys=True))
         return 2
 

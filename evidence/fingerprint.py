@@ -1,6 +1,7 @@
 """Bounded checkpoint fingerprints and collector-compatible full spectra."""
 
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -434,24 +435,32 @@ class _Spectra:
         self.layers = self.handle.create_group("layers")
         self.eigs = None  # Created by the first streaming record or the batch write.
         self.tiled_qr_views = []
+        self.measured_devices = set()
         self.config = dict(measurement) if measurement is not None else measurement_config(SimpleNamespace(analysis_source="checkpoint"))
         self.handle.attrs.update(format_version=FORMAT_VERSION, numerics_version=NUMERICS_VERSION,
                                  measurement_config_json=json.dumps(self.config, sort_keys=True),
                                  compute_device=str(compute_device))
 
-    def add(self, name, tensor):
+    def measure(self, name, tensor, device):
         cfg = self.config
         result = compute_esd_for_weight(name, tensor, cfg["evals_thresh"], cfg["bins"],
                                         cfg["fix_fingers"], cfg["xmin_pos"], cfg["conv_norm"],
-                                        cfg["filter_zeros"], cfg["use_svd"], True, self.compute_device.index,
+                                        cfg["filter_zeros"], cfg["use_svd"], True, device.index,
                                         tensor.numel(), cfg["compute_dtype"])
         if result is None:
             raise ValueError(f"No collector spectrum for view {name}")
-        if result.get("compute_device") != str(self.compute_device):
+        if result.get("compute_device") != str(device):
             raise ValueError("Collector spectrum used an unexpected compute device")
+        return result
+
+    def write_measurement(self, name, result):
+        self.measured_devices.add(result["compute_device"])
         if result.pop("spectrum_solver", None) == "tiled_qr":
             self.tiled_qr_views.append(name)
         self.add_result(name, result)
+
+    def add(self, name, tensor):
+        self.write_measurement(name, self.measure(name, tensor, self.compute_device))
 
     def _streaming_datasets(self):
         if self.eigs is None:
@@ -517,12 +526,62 @@ class _Spectra:
             # A published file always has the two record datasets readers open.
             self.layers.create_dataset("longname", (0,), dtype=h5py.string_dtype())
             self.eigs = self.handle.create_dataset("eigs", (0,), dtype=_EIGS_DTYPE)
-        if publish and self.tiled_qr_views:
-            self.handle.attrs["tiled_qr_views_json"] = json.dumps(self.tiled_qr_views)
+        if publish:
+            if self.tiled_qr_views:
+                self.handle.attrs["tiled_qr_views_json"] = json.dumps(self.tiled_qr_views)
+            if len(self.measured_devices) > 1:
+                self.handle.attrs["compute_device"] = "mixed"
+                self.handle.attrs["compute_devices_json"] = json.dumps(sorted(self.measured_devices))
         self.handle.close()
         if publish:
             os.replace(self.temporary, self.path)
         self.temporary.unlink(missing_ok=True)
+
+
+class _SpectrumGroup:
+    """Compute independent spectra on fixed devices and commit in native view order."""
+
+    def __init__(self, writer, devices, max_bytes):
+        self.writer, self.devices, self.max_bytes = writer, devices, max_bytes
+        self.queue, self.queued_bytes, self.next_device = deque(), 0, 0
+        self.auxiliary = [
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"spectrum-{i}")
+            for i in range(1, len(devices))
+        ]
+
+    def _write_oldest(self):
+        name, result, size = self.queue.popleft()
+        self.queued_bytes -= size
+        self.writer.write_measurement(name, result.result() if isinstance(result, Future) else result)
+
+    def add(self, name, tensor, *, primary_weight=None):
+        size = tensor.untyped_storage().nbytes()
+        while self.queue and (len(self.queue) >= 2 * len(self.devices)
+                              or self.queued_bytes + size > self.max_bytes):
+            self._write_oldest()
+        rank = self.next_device
+        self.next_device = (rank + 1) % len(self.devices)
+        weight = primary_weight if rank == 0 and primary_weight is not None else tensor
+        task = (name, weight, self.devices[rank])
+        # Keep the primary device on the caller so it never runs a solve
+        # in parallel with the sketch calculation on that same device.
+        result = (self.auxiliary[rank - 1].submit(self.writer.measure, *task)
+                  if rank else self.writer.measure(*task))
+        self.queue.append((name, result, size))
+        self.queued_bytes += size
+        while self.queue:
+            first = self.queue[0][1]
+            if isinstance(first, Future) and not first.done():
+                break
+            self._write_oldest()
+
+    def finish(self):
+        while self.queue:
+            self._write_oldest()
+
+    def close(self):
+        for executor in self.auxiliary:
+            executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _metadata(identity, parent, k, height, stats, elapsed):
@@ -626,7 +685,11 @@ def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cac
                     weight = full[view.sources[0]] if full is not None else stored_full.reshape(sources.entries[view.sources[0]].shape)
                 else:
                     weight = block
-                spectra.add(view.name, weight)
+                if isinstance(spectra, _SpectrumGroup):
+                    host = weight if view.geometry == "conv_flat" else cpu_full
+                    spectra.add(view.name, host, primary_weight=weight)
+                else:
+                    spectra.add(view.name, weight)
 
     def measure(group, payload):
         full, parents = payload if payload is not None else (None, {})
@@ -696,7 +759,8 @@ def fingerprint_model(manifest: dict, reader: HubReader, tier: str, out_dir: Pat
                       compute_device: str = "cpu", prefetch_groups: int | None = None,
                       prefetch_bytes: int = 512*1024**2,
                       delta_blocks: tuple[int, ...] = (ROW_BLOCK,), full_delta: bool = False,
-                      cache_self: bool = False, write_spectra: bool = True) -> Path:
+                      cache_self: bool = False, write_spectra: bool = True,
+                      spectrum_devices: tuple[str, ...] = ()) -> Path:
     """Measure one pinned manifest, publishing the final full-weight marker last."""
     manifest = normalize_manifest(manifest)
     if tier not in ("row_blocks", "full_weights") or not 1 <= sketch_k <= SKETCH_K_MAX or read_threads < 1:
@@ -708,6 +772,11 @@ def fingerprint_model(manifest: dict, reader: HubReader, tier: str, out_dir: Pat
     if parent_cache is not None and not isinstance(parent_cache, BlockCache):
         parent_cache = BlockCache(parent_cache)
     device = _compute_device(compute_device)
+    group_devices = tuple(_compute_device(value) for value in spectrum_devices)
+    if group_devices and (tier != "full_weights" or not write_spectra or group_devices[0] != device
+                          or any(other.type != device.type for other in group_devices)
+                          or device.type == "cuda" and len(set(group_devices)) != len(group_devices)):
+        raise ValueError("Spectrum groups require full spectra and distinct allocated CUDA devices")
     window = (2 if device.type == "cuda" else 0) if prefetch_groups is None else prefetch_groups
     if type(window) is not int or window not in (0, 1, 2):
         raise ValueError("prefetch_groups must be 0, 1 or 2")
@@ -737,10 +806,17 @@ def fingerprint_model(manifest: dict, reader: HubReader, tier: str, out_dir: Pat
                 if write_spectra:
                     spectra = _Spectra(out_dir / f"{safe}.full_weights.spectra.h5", device)
             records = {height: _Records(coverage, sketch_k, "full_weights" if height is None else ("row_blocks" if height == ROW_BLOCK else f"row_blocks_{height}")) for height in heights}
-            if tier == "full_weights" and (device.type == "cuda" or window):
-                _measure_prefetched(views, sources, parent_sources, parent_views, parent_cache,
-                                    heights, records, spectra, manifest, device, window, prefetch_bytes,
-                                    delta_blocks, full_delta, cache_self)
+            if tier == "full_weights" and (device.type == "cuda" or window or group_devices):
+                group = _SpectrumGroup(spectra, group_devices, 8 * prefetch_bytes) if len(group_devices) > 1 else None
+                try:
+                    _measure_prefetched(views, sources, parent_sources, parent_views, parent_cache,
+                                        heights, records, group or spectra, manifest, device, window, prefetch_bytes,
+                                        delta_blocks, full_delta, cache_self)
+                    if group:
+                        group.finish()
+                finally:
+                    if group:
+                        group.close()
                 views = []
             if tier == "row_blocks":
                 _measure_row_blocks(views, sources, parent_sources, parent_views, parent_cache, records,

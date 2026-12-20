@@ -65,6 +65,7 @@ def test_fp8_block_size_from_config_and_unknown():
     _, cov = plan_views(entries, {})
     assert {c["name"]: c["reason"] for c in cov}["kv_a.weight"] == "fp8_block_size_unknown"
 
+
 def test_lora_families_and_scaling():
     kohya = E(**{"lora_unet_x_attn1_to_k.lora_down.weight": ("BF16", (32, 640)),
                  "lora_unet_x_attn1_to_k.lora_up.weight": ("BF16", (640, 32)),
@@ -77,6 +78,23 @@ def test_lora_families_and_scaling():
     assert v[0].scale == 2.0
     v, _ = plan_views(peft, {}, adapter_config={"r": 16, "lora_alpha": 32, "use_rslora": True})
     assert v[0].scale == pytest.approx(32 / 4)
+
+
+@pytest.mark.parametrize("pattern,expected_scale", [("{}", 2.0), ('{"q_proj": 48}', 3.0)])
+def test_lora_patterns_can_be_json_objects_encoded_as_strings(pattern, expected_scale):
+    entries = E(**{"q_proj.lora_A.weight": ("F32", (16, 64)),
+                   "q_proj.lora_B.weight": ("F32", (64, 16))})
+    views, _ = plan_views(entries, {}, adapter_config={"r": "16", "lora_alpha": "32",
+                                                      "rank_pattern": "{}", "alpha_pattern": pattern})
+    assert views[0].scale == expected_scale
+
+
+def test_invalid_lora_pattern_reports_layout_error():
+    entries = E(**{"q_proj.lora_A.weight": ("F32", (16, 64)),
+                   "q_proj.lora_B.weight": ("F32", (64, 16))})
+    with pytest.raises(ValueError, match="LoRA pattern must be a JSON object"):
+        plan_views(entries, {}, adapter_config={"rank_pattern": "[]"})
+
 
 def test_unsupported_adapter_types():
     _, cov = plan_views(E(**{"m.hada_w1_a": ("F32", (8, 64))}), {})

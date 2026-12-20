@@ -62,6 +62,10 @@ _NESTED = {
 }
 
 
+class CatalogColumnError(ValueError):
+    """Identify an incompatible output column without displaying source metadata."""
+
+
 def _arrow(name, table, *, empty_text_as_null=True):
     """Explicit types also support all-empty maps, lists and whole tables.
 
@@ -83,7 +87,10 @@ def _arrow(name, table, *, empty_text_as_null=True):
             values = [None if value is None else sorted(value.items()) for value in values]
         elif kind == pa.string() and empty_text_as_null:
             values = [None if value == "" else value for value in values]
-        arrays.append(pa.array(values, type=kind, from_pandas=True))
+        try:
+            arrays.append(pa.array(values, type=kind, from_pandas=True))
+        except (pa.ArrowInvalid, pa.ArrowTypeError) as error:
+            raise CatalogColumnError(f"{name}.{column} cannot be written as {kind} ({type(error).__name__})") from error
     return pa.Table.from_arrays(arrays, names=columns)
 
 

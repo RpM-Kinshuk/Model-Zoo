@@ -12,6 +12,37 @@ from evidence.hub import HubReader
 from evidence.sketch import sketch_cosine
 
 
+def test_grouped_spectra_keep_native_fingerprints_and_layer_order(local_manifest, tmp_path, monkeypatch):
+    from threading import current_thread
+    from evidence.fingerprint import _Spectra
+
+    original = _Spectra.measure
+    threads = set()
+
+    def observe(self, name, weight, device):
+        threads.add(current_thread().name)
+        return original(self, name, weight, device)
+
+    kwargs = dict(also_row_block_sizes=(256,), prefetch_groups=1)
+    baseline = fingerprint_model(local_manifest, HubReader(), "full_weights", tmp_path / "single", **kwargs)
+    monkeypatch.setattr(_Spectra, "measure", observe)
+    grouped = fingerprint_model(local_manifest, HubReader(), "full_weights", tmp_path / "group",
+                                spectrum_devices=("cpu", "cpu"), **kwargs)
+    assert len(threads) == 2
+    for single, shared in ((baseline, grouped),
+                           (next(baseline.parent.glob("*.row_blocks.fingerprint.safetensors")),
+                            next(grouped.parent.glob("*.row_blocks.fingerprint.safetensors")))):
+        before, after = load_fingerprint(single), load_fingerprint(shared)
+        assert before.names == after.names and before.coverage == after.coverage
+        np.testing.assert_array_equal(before.rows, after.rows)
+        np.testing.assert_allclose(before.sketch, after.sketch, atol=1e-6)
+    with h5py.File(next(baseline.parent.glob("*.spectra.h5"))) as first, \
+            h5py.File(next(grouped.parent.glob("*.spectra.h5"))) as second:
+        assert first["layers/longname"].asstr()[:].tolist() == second["layers/longname"].asstr()[:].tolist()
+        for a, b in zip(first["eigs"], second["eigs"]):
+            np.testing.assert_allclose(a, b, atol=1e-6)
+
+
 @pytest.mark.parametrize("transpose", [False, True])
 def test_tiled_qr_preserves_full_rectangular_spectrum(transpose):
     from net_esd.core import _tiled_svdvals

@@ -35,6 +35,19 @@ def test_deterministic_rebuild(universe, tmp_path):
         pd.testing.assert_frame_equal(a[name], b[name])
 
 
+def test_build_preserves_bool_class_labels_without_changing_the_manifest(universe, tmp_path):
+    source, = universe.manifests.glob("*decider*.manifest.json")
+    manifest = json.loads(source.read_text())
+    manifest["decision"]["labels"] = {"0": False, "1": True, "2": 2, "3": "unknown"}
+    raw = json.dumps(manifest)
+    source.write_text(raw)
+
+    current = build_zoo(universe.manifests, [universe.fingerprints], tmp_path / "zoo", universe.root)
+    row = open_tables(current)["models"].set_index("model_key").loc[f"org/decider@{SHA11}"]
+    assert row["labels"] == {"0": "false", "1": "true", "2": "2", "3": "unknown"}
+    assert source.read_text() == raw
+
+
 def test_interrupted_build_keeps_previous(universe, tmp_path, monkeypatch):
     zoo = build_zoo(universe.manifests, [universe.fingerprints], tmp_path / "zoo", data_root=universe.root)
     before = (zoo / "models.parquet").read_bytes()

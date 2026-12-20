@@ -229,7 +229,8 @@ def build_tables(manifests: Path, fingerprints: list[Path], data_root: Path,
         declared_license = manifest.get("license")
         labels = decision.get("labels")
         if isinstance(labels, dict):
-            labels = {key: str(value) if type(value) is int else value for key, value in labels.items()}
+            labels = {key: json.dumps(value) if type(value) in (bool, int) else value
+                      for key, value in labels.items()}
         shapes = [tuple(shape) for shape in fp.shape] if fp else []
         model_rows.append(dict(model_key=key, repo_id=manifest["repo_id"], revision=manifest["revision"],
             access=access, weight_format=manifest.get("weight_format"), is_adapter=manifest.get("is_adapter", False),
