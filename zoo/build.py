@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from typing import Sequence
+from typing import Mapping, Sequence
 from uuid import uuid4
 
 import pandas as pd
@@ -167,13 +167,17 @@ def build_zoo(manifests: Path | None = None, fingerprints: list[Path] | None = N
               frame: Path | None = None, score_tables: Sequence[pd.DataFrame] = (),
               lineage_edges: Path | None = None, null: Path | None = None,
               packages: Path | None = None, conventions_id: str | None = None,
-              retain_scores: bool = True, score_sources: Path | None = None) -> Path:
+              retain_scores: bool = True, score_sources: Path | None = None,
+              verified_inputs: Mapping[Path, str] | None = None,
+              prior_catalog: Path | None = None) -> Path:
     """Read evidence artifacts, build privately, and publish with one os.replace.
 
     No checkpoint weights are read. Pre-commit failure leaves the old pointer;
     a post-commit interrupt may leave the complete new snapshot published.
     Concurrent builds use private names; last successful publication wins.
     Old generations and legacy .previous paths are never automatically deleted.
+    A caller with a private staging directory can supply SHA-256 digests it has
+    already verified for those exact, unchanged files.
     """
     if data_root is None:
         if not os.environ.get("ZOO_DATA"):
@@ -183,7 +187,10 @@ def build_zoo(manifests: Path | None = None, fingerprints: list[Path] | None = N
     requested_out = Path(out) if out is not None else root / "builds/current"
     out = requested_out.absolute().parent.resolve() / requested_out.name
     selected_packages, skipped = [], 0
-    verified_hashes = {}
+    verified_hashes = {Path(path).resolve(): digest for path, digest in (verified_inputs or {}).items()}
+    if any(not path.is_relative_to(root) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+           for path, digest in verified_hashes.items()):
+        raise ValueError("Verified input digests must refer to files inside data_root")
     package_mode = packages is not None or (manifests is None and fingerprints is None)
     package_sources = []
     if package_mode:
@@ -215,6 +222,14 @@ def build_zoo(manifests: Path | None = None, fingerprints: list[Path] | None = N
     _check_locations([out], root, sources)
     _check_output(out)
     prior = out.resolve(strict=True) if retain_scores and out.is_symlink() else None
+    if prior_catalog is not None:
+        parent_pointer = Path(prior_catalog)
+        if not retain_scores or prior is not None or not parent_pointer.is_symlink():
+            raise ValueError("An explicit prior catalog requires a fresh output and a managed prior pointer")
+        _check_output(parent_pointer)
+        prior = parent_pointer.resolve(strict=True)
+        sources.append(prior)
+        _check_locations([out], root, sources)
     prior_files = ([prior / "scores.parquet", prior / "models.parquet",
                     *sorted((prior / "score-sources").glob("*"))] if prior else [])
     prior_hashes = {path: _hash_file(path) for path in prior_files if path.is_file()}
