@@ -62,3 +62,17 @@ def test_cuda_sketch_dispatch_keeps_device_tensor(monkeypatch):
     monkeypatch.setattr(engine, '_cuda_two_sided_sketch', cuda_sketch)
     assert engine.two_sided_sketch(matrix, 4) is expected
     assert calls == [(matrix, 4)]
+
+
+
+def test_concurrent_sketches_construct_one_cold_operator(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from collections import OrderedDict
+    import evidence.sketch as sketch
+
+    monkeypatch.setattr(sketch, "_OPERATOR_CACHE", OrderedDict())
+    monkeypatch.setattr(sketch, "_CACHE_BYTES", 0)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        operators = list(pool.map(lambda _: sketch_operator(513, 1, 64), range(8)))
+    assert all(np.shares_memory(operators[0], other) for other in operators)
+    assert sketch._CACHE_BYTES == sketch._OPERATOR_CACHE[(513, 1)].nbytes

@@ -1,5 +1,6 @@
 """Deterministic nested sketches and contiguous row-block selection."""
 from collections import OrderedDict
+from threading import Lock
 
 import numpy as np
 import torch
@@ -11,6 +12,8 @@ ROW_BLOCK = 256
 ROW_START_CAP = 1920
 OPERATOR_CACHE_BYTES = 4 * 1024**3
 
+_HOST_CACHE_LOCK = Lock()
+_CUDA_CACHE_LOCK = Lock()
 _OPERATOR_CACHE = OrderedDict()
 _CACHE_BYTES = 0
 _CUDA_OPERATOR_CACHE = OrderedDict()
@@ -24,24 +27,25 @@ def sketch_operator(dim: int, side: int, k: int = SKETCH_K_DEFAULT) -> np.ndarra
     if dim <= 0 or side not in (0, 1) or not 1 <= k <= SKETCH_K_MAX:
         raise ValueError('expected dim > 0, side in {0, 1}, and 1 <= k <= 256')
     key = (dim, side)
-    operator = _OPERATOR_CACHE.pop(key, None)
-    if operator is None:
-        g = np.random.default_rng([SKETCH_SEED, dim, side]).standard_normal(
-            (SKETCH_K_MAX, dim)
-        )
-        q, r = np.linalg.qr(g.T)
-        q *= np.sign(np.diag(r))
-        operator = np.ascontiguousarray(q.T, dtype=np.float32)
-        operator.flags.writeable = False
-        if operator.nbytes <= OPERATOR_CACHE_BYTES:
-            while _OPERATOR_CACHE and _CACHE_BYTES + operator.nbytes > OPERATOR_CACHE_BYTES:
-                _, oldest = _OPERATOR_CACHE.popitem(last=False)
-                _CACHE_BYTES -= oldest.nbytes
+    with _HOST_CACHE_LOCK:
+        operator = _OPERATOR_CACHE.pop(key, None)
+        if operator is None:
+            g = np.random.default_rng([SKETCH_SEED, dim, side]).standard_normal(
+                (SKETCH_K_MAX, dim)
+            )
+            q, r = np.linalg.qr(g.T)
+            q *= np.sign(np.diag(r))
+            operator = np.ascontiguousarray(q.T, dtype=np.float32)
+            operator.flags.writeable = False
+            if operator.nbytes <= OPERATOR_CACHE_BYTES:
+                while _OPERATOR_CACHE and _CACHE_BYTES + operator.nbytes > OPERATOR_CACHE_BYTES:
+                    _, oldest = _OPERATOR_CACHE.popitem(last=False)
+                    _CACHE_BYTES -= oldest.nbytes
+                _OPERATOR_CACHE[key] = operator
+                _CACHE_BYTES += operator.nbytes
+        else:
             _OPERATOR_CACHE[key] = operator
-            _CACHE_BYTES += operator.nbytes
-    else:
-        _OPERATOR_CACHE[key] = operator
-    return operator[:min(k, dim)]
+        return operator[:min(k, dim)]
 
 
 def _matrix(w: torch.Tensor) -> np.ndarray:
@@ -63,18 +67,22 @@ def _cuda_operator(dim, side, k, device):
     """Cache the original NumPy operator on the compute device, bounded in bytes."""
     global _CUDA_CACHE_BYTES
     key = (dim, side, k, str(device))
-    operator = _CUDA_OPERATOR_CACHE.pop(key, None)
-    if operator is None:
-        fixed = sketch_operator(dim, side, k).astype(np.float64)
-        operator = torch.from_numpy(fixed).to(device)
-        size = operator.numel() * operator.element_size()
-        if size > CUDA_OPERATOR_CACHE_BYTES:
-            return operator
-        while _CUDA_OPERATOR_CACHE and _CUDA_CACHE_BYTES + size > CUDA_OPERATOR_CACHE_BYTES:
-            _, oldest = _CUDA_OPERATOR_CACHE.popitem(last=False)
-            _CUDA_CACHE_BYTES -= oldest.numel() * oldest.element_size()
-        _CUDA_CACHE_BYTES += size
-    _CUDA_OPERATOR_CACHE[key] = operator
+    with _CUDA_CACHE_LOCK:
+        if key in _CUDA_OPERATOR_CACHE:
+            _CUDA_OPERATOR_CACHE.move_to_end(key)
+            return _CUDA_OPERATOR_CACHE[key]
+    fixed = sketch_operator(dim, side, k).astype(np.float64)
+    operator = torch.from_numpy(fixed).to(device)
+    size = operator.numel() * operator.element_size()
+    if size <= CUDA_OPERATOR_CACHE_BYTES:
+        with _CUDA_CACHE_LOCK:
+            if key in _CUDA_OPERATOR_CACHE:
+                return _CUDA_OPERATOR_CACHE[key]
+            while _CUDA_OPERATOR_CACHE and _CUDA_CACHE_BYTES + size > CUDA_OPERATOR_CACHE_BYTES:
+                _, oldest = _CUDA_OPERATOR_CACHE.popitem(last=False)
+                _CUDA_CACHE_BYTES -= oldest.numel() * oldest.element_size()
+            _CUDA_OPERATOR_CACHE[key] = operator
+            _CUDA_CACHE_BYTES += size
     return operator
 
 

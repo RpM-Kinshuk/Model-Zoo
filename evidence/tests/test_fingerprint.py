@@ -14,21 +14,30 @@ from evidence.sketch import sketch_cosine
 
 def test_grouped_spectra_keep_native_fingerprints_and_layer_order(local_manifest, tmp_path, monkeypatch):
     from threading import current_thread
-    from evidence.fingerprint import _Spectra
+    from evidence.fingerprint import _Spectra, _Records
 
     original = _Spectra.measure
-    threads = set()
+    record_measure = _Records.measure
+    threads = {}
+    tiers = {}
+
+    def observe_record(self, view, *args):
+        tiers[(view.name, self.tier)] = current_thread().name
+        return record_measure(self, view, *args)
 
     def observe(self, name, weight, device):
-        threads.add(current_thread().name)
+        threads[name] = current_thread().name
         return original(self, name, weight, device)
 
     kwargs = dict(also_row_block_sizes=(256,), prefetch_groups=1)
     baseline = fingerprint_model(local_manifest, HubReader(), "full_weights", tmp_path / "single", **kwargs)
     monkeypatch.setattr(_Spectra, "measure", observe)
+    monkeypatch.setattr(_Records, "measure", observe_record)
     grouped = fingerprint_model(local_manifest, HubReader(), "full_weights", tmp_path / "group",
                                 spectrum_devices=("cpu", "cpu"), **kwargs)
-    assert len(threads) == 2
+    assert len(set(threads.values())) == 2
+    assert all(tiers[(name, "full_weights")] == worker for name, worker in threads.items())
+    assert all(tiers.get((name, "row_blocks"), worker) == worker for name, worker in threads.items())
     for single, shared in ((baseline, grouped),
                            (next(baseline.parent.glob("*.row_blocks.fingerprint.safetensors")),
                             next(grouped.parent.glob("*.row_blocks.fingerprint.safetensors")))):

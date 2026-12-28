@@ -3,6 +3,8 @@
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from contextlib import nullcontext
+from functools import partial
 import hashlib
 import json
 import math
@@ -355,15 +357,27 @@ class _Records:
         self.k, self.tier, self.records, self.seen = k, tier, [], {}
         self.by_source = {record["name"]: record for record in self.coverage}
 
-    def add(self, view, bounds, block, stored, factors, dtype, delta, *, host_block=None):
-        digest = _block_hash(stored if stored is not None else (
-            host_block if host_block is not None else block.float()), dtype if stored is not None else "F32")
+    def claim(self, view, bounds, stored, host_block, dtype):
+        digest = _block_hash(stored if stored is not None else host_block,
+                             dtype if stored is not None else "F32")
         duplicate_key = (view.matrix_shape, bounds, digest)
         if duplicate_key in self.seen:
             for source in view.sources:
                 self.by_source[source].setdefault("duplicate_of", self.seen[duplicate_key])
-            return False
+            return None
         self.seen[duplicate_key] = view.name
+        for source in view.sources:
+            self.by_source[source].setdefault("views", []).append(view.name)
+        return digest
+
+    def add(self, view, bounds, block, stored, factors, dtype, delta, *, host_block=None):
+        digest = self.claim(view, bounds, stored, host_block if host_block is not None else block.float(), dtype)
+        if digest is None:
+            return False
+        self.records.append(self.measure(view, bounds, block, factors, delta, digest))
+        return True
+
+    def measure(self, view, bounds, block, factors, delta, digest):
         sketch = two_sided_sketch(block, self.k)
         padded = np.zeros((self.k, self.k), np.float32)
         padded[:sketch.shape[0], :sketch.shape[1]] = sketch
@@ -380,11 +394,7 @@ class _Records:
                 product = rb @ ra.T
                 singular = _svdvals_for_measurement(product) if product.is_cuda else torch.linalg.svdvals(product)
             spectrum = torch.sort(singular.square()).values.float().cpu().numpy()
-        self.records.append(dict(view=view, rows=bounds, sha256=digest, sketch=padded,
-                                 spectrum=spectrum, delta=delta))
-        for source in view.sources:
-            self.by_source[source].setdefault("views", []).append(view.name)
-        return True
+        return dict(view=view, rows=bounds, sha256=digest, sketch=padded, spectrum=spectrum, delta=delta)
 
     def write(self, path, meta):
         records = sorted(self.records, key=lambda record: record["view"].name)
@@ -544,30 +554,47 @@ class _SpectrumGroup:
     def __init__(self, writer, devices, max_bytes):
         self.writer, self.devices, self.max_bytes = writer, devices, max_bytes
         self.queue, self.queued_bytes, self.next_device = deque(), 0, 0
-        self.auxiliary = [
+        self.device_tasks = [[] for _ in devices]
+        self.workers = [
             ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"spectrum-{i}")
-            for i in range(1, len(devices))
+            for i in range(len(devices))
         ]
 
     def _write_oldest(self):
-        name, result, size = self.queue.popleft()
+        commit, result, size = self.queue.popleft()
         self.queued_bytes -= size
-        self.writer.write_measurement(name, result.result() if isinstance(result, Future) else result)
+        commit(result.result() if isinstance(result, Future) else result)
 
-    def add(self, name, tensor, *, primary_weight=None):
-        size = tensor.untyped_storage().nbytes()
+    def reserve(self, size):
         while self.queue and (len(self.queue) >= 2 * len(self.devices)
                               or self.queued_bytes + size > self.max_bytes):
             self._write_oldest()
+
+    def submit_layer(self, size, calculate, commit):
+        # Each device owns one serial executor. Prefer one whose previous layer has finished.
+        ranks = [(self.next_device + i) % len(self.devices) for i in range(len(self.devices))]
+        rank = min(ranks, key=lambda i: sum(not f.done() for f in self.device_tasks[i]))
+        self.device_tasks[rank] = [f for f in self.device_tasks[rank] if not f.done()]
+        self.next_device = (rank + 1) % len(self.devices)
+        future = self.workers[rank].submit(calculate, self.devices[rank])
+        self.device_tasks[rank].append(future)
+        self.queue.append((commit, future, size))
+        self.queued_bytes += size
+        while self.queue and self.queue[0][1].done():
+            self._write_oldest()
+
+    def add(self, name, tensor, *, primary_weight=None):
+        size = tensor.untyped_storage().nbytes()
+        self.reserve(size)
         rank = self.next_device
         self.next_device = (rank + 1) % len(self.devices)
         weight = primary_weight if rank == 0 and primary_weight is not None else tensor
         task = (name, weight, self.devices[rank])
         # Keep the primary device on the caller so it never runs a solve
         # in parallel with the sketch calculation on that same device.
-        result = (self.auxiliary[rank - 1].submit(self.writer.measure, *task)
+        result = (self.workers[rank].submit(self.writer.measure, *task)
                   if rank else self.writer.measure(*task))
-        self.queue.append((name, result, size))
+        self.queue.append((partial(self.writer.write_measurement, name), result, size))
         self.queued_bytes += size
         while self.queue:
             first = self.queue[0][1]
@@ -580,7 +607,7 @@ class _SpectrumGroup:
             self._write_oldest()
 
     def close(self):
-        for executor in self.auxiliary:
+        for executor in self.workers:
             executor.shutdown(wait=True, cancel_futures=True)
 
 
@@ -644,6 +671,69 @@ def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cac
                    for name, height, other, bounds in parent_requests(group)}
         return child, parents
 
+    def submit_layer(view, full):
+        # Keep decoded inputs private to this view, including views sharing packed sources.
+        # Account for source storage, host decoding/hashing, companions and sketch QR workspace.
+        rows, cols = view.matrix_shape
+        decoded = 4 * cols * sum(rows if h is None else min(rows, h) for h in records)
+        source_bytes = sum(sources.entries[n].end - sources.entries[n].start for n in view.sources)
+        size = 2 * source_bytes + 4 * decoded + 3 * max(rows, cols) * SKETCH_K_MAX * 8
+        spectra.reserve(size)
+        cpu_full, stored_full, factors_full = sources.block(view, (0, rows), full)
+        blocks = []
+        dtype = sources.entries[view.sources[0]].dtype
+        for height, result in records.items():
+            bounds = (0, rows) if height is None else row_block_bounds(rows, height)
+            lo, hi = bounds
+            if height is None:
+                block, stored = cpu_full, stored_full
+            elif view.decode == "plain" and view.geometry != "lora_product":
+                block = cpu_full[lo:hi]
+                stored = stored_full[lo:hi] if stored_full is not None else None
+            else:
+                block, stored, _ = sources.block(view, bounds, full)
+            digest = result.claim(view, bounds, stored, block, dtype)
+            if digest is not None:
+                blocks.append((result, height, bounds, block, digest))
+        if not blocks:
+            return
+        conv_weight = None
+        if view.geometry == "conv_flat":
+            name = view.sources[0]
+            conv_weight = full[name] if full is not None else stored_full.reshape(sources.entries[name].shape)
+
+        def calculate(assigned):
+            output = []
+            spectrum = None
+            with torch.cuda.device(assigned) if assigned.type == "cuda" else nullcontext():
+                full_device = _view_device(cpu_full, assigned)
+                resident = None
+                for result, height, bounds, block, digest in blocks:
+                    target = full_device if height is None else assigned
+                    if height is not None and resident is not None:
+                        weight = resident[bounds[0]:bounds[1]]
+                    else:
+                        weight = _to_compute(block, target)
+                    if height is None and target == assigned and view.decode == "plain" and view.geometry != "lora_product":
+                        resident = weight
+                    factors = None
+                    if factors_full is not None and height is not None:
+                        lo, hi = bounds
+                        factors = tuple(_to_compute(f, target) for f in (factors_full[0][lo:hi], factors_full[1]))
+                    output.append((result, result.measure(view, bounds, weight, factors, _no_delta(), digest)))
+                    if height is None:
+                        spectrum = spectra.writer.measure(view.name, conv_weight if conv_weight is not None else weight, assigned)
+            return output, spectrum
+
+        def commit(measurement):
+            output, spectrum = measurement
+            for result, record in output:
+                result.records.append(record)
+            if spectrum is not None:
+                spectra.writer.write_measurement(view.name, spectrum)
+
+        spectra.submit_layer(size, calculate, commit)
+
     def measure_view(view, full, parents):
         plain = view.decode == "plain" and view.geometry != "lora_product"
         cpu_full, stored_full, factors_full = sources.block(view, (0, view.matrix_shape[0]), full)
@@ -694,7 +784,10 @@ def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cac
     def measure(group, payload):
         full, parents = payload if payload is not None else (None, {})
         for view in group:
-            measure_view(view, full, parents)
+            if isinstance(spectra, _SpectrumGroup) and parent_sources is None and parent_cache is None:
+                submit_layer(view, full)
+            else:
+                measure_view(view, full, parents)
 
     loader = SourcePrefetch(groups, load, estimate, window=window, max_bytes=max_bytes)
     try:
