@@ -427,6 +427,51 @@ def test_workers_auto_on_cpu(monkeypatch):
     assert _execution_policy("auto", "auto") == (["cpu"], 1)
 
 
+def test_batch_accepts_adaptive_full_spectrum_gpu_groups(monkeypatch, tmp_path):
+    import evidence.cli as cli
+
+    captured = []
+    monkeypatch.setattr(cli, "_execution_policy", lambda *args: (["cuda:0", "cuda:1"], 2))
+    monkeypatch.setattr(cli, "_run_many", lambda args, *unused: captured.append(args) or 0)
+    assert main(["batch", "--models", "models.csv", "--manifests", "manifests", "--out", str(tmp_path),
+                 "--measurement_mode", "full_weights", "--spectrum-gpus", "auto",
+                 "--no-with_parent", "--no-parent_cache"]) == 0
+    assert captured[0].spectrum_gpus == "auto" and captured[0].workers == 2
+
+
+@pytest.mark.parametrize(("device_count", "tier", "flags", "expected_groups"), [
+    (2, "full_weights", ("--no-with_parent", "--no-parent_cache"), "auto"),
+    (4, "full_weights", ("--no-with_parent", "--no-parent_cache", "--workers", "2"), "auto"),
+    (1, "full_weights", ("--no-with_parent", "--no-parent_cache"), 1),
+    (0, "full_weights", ("--no-with_parent", "--no-parent_cache"), 1),
+    (2, "row_blocks", ("--no-with_parent", "--no-parent_cache"), 1),
+    (2, "full_weights", ("--no-parent_cache",), 1),
+    (2, "full_weights", ("--no-with_parent",), 1),
+    (2, "full_weights", ("--no-with_parent", "--no-parent_cache", "--workers", "1"), 1),
+    (2, "full_weights", ("--no-with_parent", "--no-parent_cache", "--retry_denied"), 1),
+    (2, "full_weights", ("--no-with_parent", "--no-parent_cache", "--spectrum-gpus", "1"), 1),
+    (2, "full_weights", ("--no-with_parent", "--no-parent_cache", "--spectrum-gpus", "2", "--workers", "1"), 2),
+    (4, "full_weights", ("--no-with_parent", "--no-parent_cache", "--spectrum-gpus", "auto", "--workers", "1"), "auto"),
+])
+def test_batch_defaults_to_adaptive_only_for_independent_multi_gpu_workers(
+        monkeypatch, tmp_path, device_count, tier, flags, expected_groups):
+    import evidence.cli as cli
+
+    devices = [f"cuda:{index}" for index in range(device_count)] or ["cpu"]
+    captured = []
+    monkeypatch.setattr(cli, "_execution_policy",
+                        lambda _, workers: (devices, len(devices) if workers == "auto" else int(workers)))
+    monkeypatch.setattr(cli, "_run_many", lambda args, *unused: captured.append(args) or 0)
+    assert main(["batch", "--models", "models.csv", "--manifests", "manifests", "--out", str(tmp_path),
+                 "--measurement_mode", tier, *flags]) == 0
+    args = captured[0]
+    assert args.spectrum_gpus == expected_groups
+    if expected_groups == "auto" and "--spectrum-gpus" not in flags:
+        assert args.devices == devices[:args.workers]
+    else:
+        assert args.devices == devices
+
+
 def test_batch_resume_respects_delta_policy(local_manifest, tmp_path):
     from evidence.manifest import write_manifest
     from evidence.fingerprint import load_fingerprint

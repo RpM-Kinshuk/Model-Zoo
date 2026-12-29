@@ -59,16 +59,21 @@ class Prefetcher:
         self.stop = threading.Event()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-prefetch")
         self.pending, self.transferred = {}, {}
+        self.launched_ids = set()
         self.index, self.reserved = 0, 0
         self._fill()
+
+    @staticmethod
+    def _size(job):
+        return sum(item[3] for item in job.prefetch_files) + METADATA_ALLOWANCE
 
     def _fill(self):
         if not self.tracker or not self.tracker.cache_root or self.stop.is_set():
             return
         while self.index < len(self.jobs) and len(self.pending) < self.max_models:
             job = self.jobs[self.index]
-            size = sum(item[3] for item in job.prefetch_files) + METADATA_ALLOWANCE
-            if not job.prefetch_files or size > self.max_bytes:
+            size = self._size(job)
+            if job.worker_id in self.launched_ids or not job.prefetch_files or size > self.max_bytes:
                 self.index += 1
                 continue
             if self.reserved + size > self.max_bytes:
@@ -78,6 +83,13 @@ class Prefetcher:
             self.pending[job.worker_id] = (future, path, size)
             self.reserved += size
             self.index += 1
+
+    def ready(self, job):
+        entry = self.pending.get(job.worker_id)
+        if entry is not None:
+            return entry[0].done()
+        return (not self.tracker or not self.tracker.cache_root or not self.max_models
+                or not job.prefetch_files or self._size(job) > self.max_bytes)
 
     def claim(self, job, progress, stopped=lambda: False):
         self._fill()
@@ -101,6 +113,7 @@ class Prefetcher:
         return job
 
     def launched(self, job):
+        self.launched_ids.add(job.worker_id)
         entry = self.pending.pop(job.worker_id, None)
         if entry:
             self.transferred[job.worker_id] = entry[1]

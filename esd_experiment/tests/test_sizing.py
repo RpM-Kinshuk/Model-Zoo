@@ -66,6 +66,24 @@ def test_prefetch_zero_and_oversized_budget_never_download(tmp_path):
     tracker.close()
 
 
+def test_prefetch_does_not_recreate_cache_after_out_of_order_launch(tmp_path):
+    from prefetch import Prefetcher
+    from gputracker.supervision import WorkerJob, WorkerStateTracker
+
+    tracker = WorkerStateTracker(tmp_path / "logs", run_id="test", cache_root=tmp_path / "cache")
+    files = (("org/model", "a" * 40, "model.safetensors", 10),)
+    head, follower = (WorkerJob("true", worker_id=name, prefetch_files=files) for name in ("head", "follower"))
+    prefetch = Prefetcher([head, follower], tracker, max_models=1, max_bytes=1024**3,
+                          downloader=lambda *unused: None)
+    try:
+        prefetch.launched(follower)
+        prefetch.launched(head)
+        assert follower.worker_id not in prefetch.pending
+    finally:
+        prefetch.close()
+        tracker.close()
+
+
 def test_worker_cache_cannot_adopt_arbitrary_path(tmp_path):
     from gputracker.supervision import WorkerJob, WorkerStateTracker
     tracker = WorkerStateTracker(tmp_path / "logs", run_id="test", cache_root=tmp_path / "cache")

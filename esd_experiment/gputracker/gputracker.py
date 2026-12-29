@@ -4,7 +4,9 @@
 # This script assume exclusive usage of the GPUs. 
 # If you have limited usage of GPUs, you can limit the range of gpu indices you are using.
 
+from collections import deque
 from dataclasses import replace
+from itertools import islice
 from typing import Optional
 import json
 import logging
@@ -197,57 +199,61 @@ class GPUDispatcher:
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, self.handle_reload)
 
-    def get_free_gpus(self, num_needed, progress=None):
-        """Blocking call to get free GPUs"""
-        counter = {}
+    def sample_idle_gpus(self, counter):
+        """Take one physical sample for consecutive idle checks."""
+        try:
+            with self.lock:
+                allowed = self.config["available_gpus"]
+                threshold = self.config["memory_threshold_mb"]
+                max_checks = self.config["max_checks"]
+                occupied = self.occupied_gpus.copy()
+            stats = gpustat.GPUStatCollection.new_query().gpus
+            candidates = []
+            for device in allowed:
+                if device >= len(stats):
+                    self.fail(f"Configured GPU {device} is not present; check gpu_config.json")
+                    return []
+                status = stats[device]
+                if status["memory.used"] < threshold and not status["processes"] and device not in occupied:
+                    counter[device] = counter.get(device, 0) + 1
+                    if counter[device] >= max_checks:
+                        candidates.append(device)
+                else:
+                    counter.pop(device, None)
+            return candidates
+        except Exception as error:
+            counter.clear()
+            logging.error(f"Could not query GPU stats: {error}")
+            return []
 
-        while not self.shutdown_event.is_set():
-            if self.drain_event.is_set(): return None # Signal to stop dispatching new jobs
+    def reserve_gpus(self, candidates, num_needed):
+        """Atomically reserve a complete group from a recent idle sample."""
+        with self.lock:
+            if self.shutdown_event.is_set() or self.drain_event.is_set() or self.reload_event.is_set():
+                return None
+            eligible = [device for device in candidates if device in self.config["available_gpus"]
+                        and device not in self.occupied_gpus]
+            if len(eligible) < num_needed:
+                return None
+            selected = eligible[:num_needed]
+            self.occupied_gpus.update(selected)
+            return selected
+
+    def get_free_gpus(self, num_needed, progress=None):
+        """Wait for a complete group of idle GPUs."""
+        counter = {}
+        while not (self.shutdown_event.is_set() or self.drain_event.is_set()):
             if progress:
                 progress()
             if self.reload_event.is_set():
                 self.reload_event.clear()
-                self.load_config()  # Failed reloads retain the previous settings.
+                self.load_config()
                 counter.clear()
-        
-            try:
-                #Always read latest config
-                with self.lock:
-                    allowed_gpus = self.config["available_gpus"]
-                    threshold = self.config["memory_threshold_mb"]
-                    max_checks = self.config["max_checks"]
-                    current_occupied = list(self.occupied_gpus)
-
-                stats = gpustat.GPUStatCollection.new_query()
-
-                # Logic to find free GPUs
-                candidates = []
-                for i in allowed_gpus:
-                    if i >= len(stats.gpus):
-                        self.fail(f"Configured GPU {i} is not present; check gpu_config.json")
-                        return None
-                    
-                    if (stats.gpus[i]['memory.used'] < threshold
-                            and stats.gpus[i]['processes'] == [] and i not in current_occupied):
-                        counter[i] = counter.get(i, 0) + 1
-                        if counter[i] >= max_checks:
-                            candidates.append(i)
-                    else:
-                        counter.update({i: 0})
-
-                if len(candidates) >= num_needed:
-                    selected = candidates[:num_needed]
-                    with self.lock:
-                        self.occupied_gpus.update(selected)
-                    return selected
-
+            selected = self.reserve_gpus(self.sample_idle_gpus(counter), num_needed)
+            if selected is not None:
+                return selected
+            if not self.shutdown_event.is_set():
                 time.sleep(5)
-
-            except Exception as e:
-                counter.clear()  # A failed query is not evidence of continued idleness.
-                logging.error(f"Could not query GPU stats: {e}")
-                time.sleep(5)
-
         return None
 
 # --- Thread Classes ---
@@ -387,23 +393,93 @@ class DispatchThread(threading.Thread):
             return True
         return sum(1 for thread in threads if thread.is_alive()) < max_concurrent_jobs
 
-    def _wait_for_job_slot(self, threads):
-        while not self._has_job_slot(threads):
-            self._progress()
-            if self.dispatcher.reload_event.is_set():
-                self.dispatcher.reload_event.clear()
-                self.dispatcher.load_config()
-            if self.dispatcher.shutdown_event.is_set() or self.dispatcher.drain_event.is_set():
-                return False
-            time.sleep(5)
-        return True
-
     def _coerce_job(self, item, index: int) -> WorkerJob:
         if isinstance(item, WorkerJob):
             worker_id = safe_worker_name(item.worker_id) if item.worker_id else f"{index:06d}-{safe_worker_name(item.label or item.model_id or item.command)}"
             return replace(item, worker_id=worker_id, label=item.label or item.model_id or worker_id)
         command = str(item)
         return WorkerJob(command=command, worker_id=f"{index:06d}-{safe_worker_name(command)[:80]}", label=command[:120])
+
+    def _stopping(self):
+        return self.dispatcher.shutdown_event.is_set() or self.dispatcher.drain_event.is_set()
+
+    def _launch(self, job, cuda_devices):
+        started = False
+        try:
+            if self.prefetcher:
+                job = self.prefetcher.claim(job, self._progress, self._stopping)
+            if self._stopping():
+                return
+            worker = ChildThread(job.worker_id, 1, cuda_devices, job,
+                                 self.logger, self.dispatcher, self.state_tracker)
+            worker.start()
+            started = True
+        finally:
+            if not started:
+                with self.dispatcher.lock:
+                    self.dispatcher.occupied_gpus.difference_update(cuda_devices)
+        self.workers.append(worker)
+        if self.prefetcher:
+            self.prefetcher.launched(job)
+        return worker
+
+    def _dispatch_ready(self, jobs):
+        pending = deque(jobs)
+        running = []
+        counter = {}
+        idle = []
+        next_check = 0.0
+        backfill_budget = {}
+        while pending and not self._stopping():
+            self._progress()
+            if self.dispatcher.reload_event.is_set():
+                self.dispatcher.reload_event.clear()
+                self.dispatcher.load_config()
+                counter.clear()
+                idle = []
+            running = [worker for worker in running if worker.is_alive()]
+            if not self._has_job_slot(running):
+                idle = []
+                counter.clear()
+                time.sleep(.5)
+                continue
+
+            with self.dispatcher.lock:
+                pool_size = len(self.dispatcher.config["available_gpus"])
+            lookahead = max(2, self.prefetch_models, pool_size)
+            blocked = None
+            for job in islice(pending, lookahead):
+                if self.prefetcher and not self.prefetcher.ready(job):
+                    continue
+                needed = 0 if job.cpu_only else job.num_gpus or self.num_gpus_needed
+                if needed and time.monotonic() >= next_check:
+                    if time.monotonic() >= next_check + 5:
+                        counter.clear()  # An idle observation from a missed poll is stale.
+                    idle = self.dispatcher.sample_idle_gpus(counter)
+                    next_check = time.monotonic() + 5
+                # Let a blocked ready job yield one wave of currently idle cards.
+                # This bounds bypasses until its full allocation is available.
+                allowance = backfill_budget.get(blocked, len(idle))
+                if blocked is not None and needed > allowance:
+                    continue
+                cuda_devices = self.dispatcher.reserve_gpus(idle, needed) if needed else []
+                if cuda_devices is None:
+                    blocked = blocked or job.worker_id
+                    continue
+                if blocked is not None and cuda_devices:
+                    backfill_budget[blocked] = allowance - len(cuda_devices)
+                backfill_budget.pop(job.worker_id, None)
+                for device in cuda_devices:
+                    idle.remove(device)
+                    counter.pop(device, None)
+                pending.remove(job)
+                worker = self._launch(job, cuda_devices)
+                if worker is not None:
+                    running.append(worker)
+                break
+            else:
+                idle = []  # Sample again before launching after a wait.
+                time.sleep(.5)
 
     def run(self):
         try:
@@ -414,39 +490,16 @@ class DispatchThread(threading.Thread):
                 self.progress_thread.start()
             if self.state_options:
                 self.state_tracker = WorkerStateTracker(**self.state_options, on_failure=self.dispatcher.fail)
+            jobs = [self._coerce_job(item, index) for index, item in enumerate(self.bash_command_list)]
+            if len({job.worker_id for job in jobs}) != len(jobs):
+                raise ValueError("Worker IDs must be unique")
             if self.prefetch_models and self.state_tracker:
                 from prefetch import Prefetcher
-                self.prefetcher = Prefetcher([self._coerce_job(item, i) for i, item in enumerate(self.bash_command_list)],
-                                            self.state_tracker, max_models=self.prefetch_models,
+                self.prefetcher = Prefetcher(jobs, self.state_tracker, max_models=self.prefetch_models,
                                             max_bytes=int(self.prefetch_max_gib * 1024**3))
             self.logger.info(f"Starting PID: {os.getpid()}: {self.name}")
             self.logger.info("Controls: SIGHUP=Reload Config, SIGUSR1=Drain, SIGINT/SIGTERM=Stop and clean up")
-            for i, item in enumerate(self.bash_command_list):
-                self._progress()
-                if self.dispatcher.shutdown_event.is_set() or self.dispatcher.drain_event.is_set():
-                    break
-                if not self._wait_for_job_slot(self.workers):
-                    break
-                job = self._coerce_job(item, i)
-                if self.prefetcher:
-                    job = self.prefetcher.claim(job, self._progress, lambda: self.dispatcher.shutdown_event.is_set() or self.dispatcher.drain_event.is_set())
-                if self.dispatcher.shutdown_event.is_set() or self.dispatcher.drain_event.is_set():
-                    break
-                cuda_devices = [] if job.cpu_only else self.dispatcher.get_free_gpus(job.num_gpus or self.num_gpus_needed, progress=self._progress)
-                if cuda_devices is None:
-                    break
-                try:
-                    worker = ChildThread(job.worker_id, 1, cuda_devices, job,
-                                         self.logger, self.dispatcher, self.state_tracker)
-                    worker.start()
-                    self.workers.append(worker)
-                    if self.prefetcher:
-                        self.prefetcher.launched(job)
-                except Exception:
-                    with self.dispatcher.lock:
-                        self.dispatcher.occupied_gpus.difference_update(cuda_devices)
-                    raise
-                time.sleep(2)
+            self._dispatch_ready(jobs)
         except Exception as exc:
             self.dispatcher.fail(f"Dispatch failed: {exc}")
         finally:

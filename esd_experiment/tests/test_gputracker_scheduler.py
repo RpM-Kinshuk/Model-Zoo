@@ -553,15 +553,11 @@ def test_dispatch_start_failure_returns_unstarted_reservation(tmp_path, monkeypa
     dispatcher = _dispatcher(tmp_path, monkeypatch)
     launched = []
 
-    def reserve(_num_needed, progress=None):
-        dispatcher.occupied_gpus.add(0)
-        return [0]
-
     def fail_start(thread):
         launched.append(thread.job.worker_id)
         raise RuntimeError("injected thread-start failure")
 
-    monkeypatch.setattr(dispatcher, "get_free_gpus", reserve)
+    monkeypatch.setattr(dispatcher, "sample_idle_gpus", lambda _counter: [0])
     monkeypatch.setattr(ChildThread, "start", fail_start)
     thread = DispatchThread("test", [WorkerJob("true", worker_id="first"), WorkerJob("true", worker_id="second")],
                             _Logger(), dispatcher)
@@ -569,6 +565,45 @@ def test_dispatch_start_failure_returns_unstarted_reservation(tmp_path, monkeypa
     assert launched == ["first"]
     assert dispatcher.error and dispatcher.shutdown_event.is_set()
     assert not dispatcher.occupied_gpus
+
+
+def test_dispatch_backfills_idle_gpu_without_shrinking_a_waiting_job(tmp_path, monkeypatch):
+    dispatcher = _dispatcher(tmp_path, monkeypatch)
+    dispatcher.config.update(available_gpus=[0, 1], max_checks=1)
+    launched = []
+    probes = []
+    clock = [0.0]
+
+    def gpu_stats():
+        probes.append(clock[0])
+        first_busy = len(probes) == 1
+        return SimpleNamespace(gpus=[{"memory.used": int(first_busy), "processes": [1] if first_busy else []},
+                                     {"memory.used": 0, "processes": []}])
+
+    class FinishedWorker:
+        def __init__(self, name, counter, devices, job, logger, dispatcher, state_tracker):
+            self.name, self.devices = name, tuple(devices)
+
+        def start(self):
+            launched.append((self.name, self.devices))
+            dispatcher.occupied_gpus.difference_update(self.devices)
+
+        def is_alive(self):
+            return False
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(gputracker_module.gpustat.GPUStatCollection, "new_query", gpu_stats)
+    monkeypatch.setattr(gputracker_module, "ChildThread", FinishedWorker)
+    monkeypatch.setattr(gputracker_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(gputracker_module.time, "sleep", advance)
+    monkeypatch.setattr(DispatchThread, "_show_progress", lambda self: None)
+    jobs = [WorkerJob("true", worker_id="large", num_gpus=2), WorkerJob("true", worker_id="small", num_gpus=1)]
+    DispatchThread("test", jobs, _Logger(), dispatcher).run()
+    assert dispatcher.error is None and not dispatcher.occupied_gpus
+    assert launched == [("small", (1,)), ("large", (0, 1))]
+    assert probes[1] - probes[0] >= 5
 
 
 def test_unconfirmed_termination_retains_cache_and_gpu_reservation(tmp_path, monkeypatch):

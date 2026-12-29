@@ -707,6 +707,11 @@ Cache removal is deliberate: checkpoint storage previously grew without bound,
 even over a few models. Re-downloading can be an acceptable tradeoff on this
 shared HPC server. GPU availability checks, runtime signals, scoped shutdown
 and resume from completed outputs are also intentional operating safeguards.
+Ready models can use idle GPUs while earlier jobs are downloading or waiting
+for a larger group. A ready job waiting for GPUs can be passed by one wave of
+jobs on the currently idle cards. Each worker starts with its full requested
+GPU count after the configured idle checks.
+
 Availability checks are not a reservation against other users or runners:
 another job can start after a GPU passes the idle checks. Coordinate an exclusive
 window for isolated performance measurements. Device-wide GPU memory includes

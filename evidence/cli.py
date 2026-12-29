@@ -4,7 +4,9 @@ import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import ExitStack, closing
 import csv
+from functools import partial
 import json
 import multiprocessing
 import os
@@ -237,6 +239,18 @@ def _batch_job(job):
         if tier == "full_weights":
             companions += [(_artifact(manifest, out, "row_blocks" if h == ROW_BLOCK else f"row_blocks_{h}"),
                             "row_blocks" if h == ROW_BLOCK else f"row_blocks_{h}", h) for h in options["also_row_block_sizes"]]
+        if options.get("adaptive_gpus"):
+            from safetensors import SafetensorError, safe_open
+
+            for artifact, _, _ in companions:
+                if artifact.is_file():
+                    try:
+                        with safe_open(artifact, framework="numpy") as existing:
+                            identity = existing.metadata() or {}
+                    except SafetensorError:
+                        continue  # Ordinary resume can replace an incomplete or corrupt file.
+                    if any(key in identity and identity[key] != manifest[key] for key in ("repo_id", "revision")):
+                        raise ValueError(f"Artifact belongs to a different checkpoint: {artifact.name}")
         complete = all(_complete(p, manifest, t, k, h, parent_id,
                                  delta_blocks=options["delta_blocks"], full_delta=options["full_delta"]) for p, t, h in companions)
         # Expert selection is stored in coverage, not in the frozen metadata.
@@ -254,6 +268,8 @@ def _batch_job(job):
                 actual = {c["name"] for c in fp.coverage if c.get("reason") == "expert_not_sampled"}
                 complete = expected == actual
         if not complete:
+            if options.get("resource_error"):
+                raise ValueError(options["resource_error"])
             path = fingerprint_model(manifest, _READER, tier, out, parent=parent,
                                      parent_cache=(BlockCache(options["parent_cache"], int(options["parent_cache_max_gib"] * 1024**3))
                                                    if options["parent_cache"] is not None else None), sketch_k=k,
@@ -343,6 +359,30 @@ def _batch_options(args, row, likely_parents):
     return options
 
 
+def _leased_batch_job(job, devices, resource_error, factory, api):
+    row, manifest, options, manifests = job
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    visible = visible.split(",") if visible is not None else None
+    indices = [int(device.split(":")[1]) for device in devices]
+    from torch import cuda
+    if cuda.is_initialized():
+        raise RuntimeError("Adaptive worker initialized CUDA before its devices were assigned")
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(visible[index].strip() if visible is not None else str(index)
+                                                 for index in indices)
+    local = [f"cuda:{index}" for index in range(len(indices))] or ["cpu"]
+    _init_worker(factory, api, local)
+    options = dict(options, devices=local, compute_device=local[0], spectrum_gpus=len(local),
+                   resource_error=resource_error, adaptive_gpus=True)
+    return _batch_with_retry((row, manifest, options, manifests))
+
+
+def _run_isolated_batch(job, devices, resource_error, *, factory, api):
+    row, manifest, options, _ = job  # Parent-free solves only need their own manifest.
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=1, mp_context=context) as pool:
+        return pool.submit(_leased_batch_job, (row, manifest, options, ()), devices, resource_error, factory, api).result()
+
+
 def _run_many(args, factory, api):
     out = Path(args.out)
     _clean(out)
@@ -384,22 +424,29 @@ def _run_many(args, factory, api):
             else:
                 jobs.append((row, manifest, _batch_options(args, row, likely_parents), manifests))
     function = _manifest_job if args.command == "manifest" else _batch_with_retry
-    if args.workers == 1:
-        _init_worker(factory, api, args.devices)
-        results = map(function, jobs)
+    with ExitStack() as stack:
+        if args.command == "batch" and args.spectrum_gpus == "auto" and jobs:
+            from .gpu_batch import available_resources, run_adaptive_batch
+
+            capacity, host_budget = available_resources(args.devices)
+            run = partial(_run_isolated_batch, factory=factory, api=api)
+            results = stack.enter_context(closing(run_adaptive_batch(
+                jobs, capacity, host_budget, args.workers, lambda job: _artifact(job[1], out, args.tier).name, run)))
+        elif not jobs:
+            results = ()
+        elif args.workers == 1:
+            _init_worker(factory, api, args.devices)
+            results = map(function, jobs)
+        else:
+            context = multiprocessing.get_context("spawn" if args.devices[0].startswith("cuda") else "fork")
+            counter = context.Value("i", 0)
+            pool = stack.enter_context(ProcessPoolExecutor(max_workers=args.workers, mp_context=context,
+                initializer=_init_worker, initargs=(factory, api, args.devices, counter)))
+            results = pool.map(function, jobs)
         for record, manifest in results:
             records.append(record)
             if manifest:
                 write_manifest(manifest, out if args.command == "manifest" else Path(args.manifests))
-    else:
-        context = multiprocessing.get_context("spawn" if args.devices[0].startswith("cuda") else "fork")
-        counter = context.Value("i", 0)
-        with ProcessPoolExecutor(max_workers=args.workers, mp_context=context, initializer=_init_worker,
-                                 initargs=(factory, api, args.devices, counter)) as pool:
-            for record, manifest in pool.map(function, jobs):
-                records.append(record)
-                if manifest:
-                    write_manifest(manifest, out if args.command == "manifest" else Path(args.manifests))
     if args.command == "manifest" and args.include_declared_bases:
         known = {r["repo_id"] for r in rows}
         base_rows = []
@@ -463,11 +510,22 @@ def _batch_with_retry(job):
         marker.touch()
     if options.get("retry_manifest"):
         try:
+            if options.get("resource_error"):
+                raise ValueError(options["resource_error"])
+            pin = manifest["repo_id"], manifest["revision"]
             manifest = _make_manifest(row["repo_id"], _retry_revision(manifest, row), _READER, _API)
+            if options.get("adaptive_gpus") and (manifest["repo_id"], manifest["revision"]) != pin:
+                raise ValueError("Retried checkpoint differs from the original pin")
         except Exception as exc:
             return dict(row, stage="batch", status="failed", reason="no_access" if isinstance(exc, AccessDenied) else "error",
                         message=_message(exc), bytes_read=0, range_reads=0, resolves=0,
                         elapsed_seconds=0, view_counts={}), None
+        if manifest["access"] == "granted" and (limits := options.get("adaptive_retry_limits")) is not None:
+            from .gpu_batch import fit_memory
+
+            capacity, host_budget = limits
+            _, resource_error = fit_memory(manifest, capacity, host_budget, options["all_experts"])
+            options = dict(options, resource_error=resource_error)
         result, denied_manifest = _batch_job((row, manifest, options, manifests))
         return result, denied_manifest or manifest
     return _batch_job(job)
@@ -579,8 +637,9 @@ def _parser():
             command.add_argument("--sketch_k", default="auto")
             command.add_argument("--all_experts", action=argparse.BooleanOptionalAction, default="auto")
             command.add_argument("--compute_device", default="auto", help="Spectrum and parent-delta device: cpu or cuda:<index>")
-            command.add_argument("--spectrum-gpus", type=int, choices=(1, 2, 4), default=1,
-                                 help="Use this many CUDA devices for independent full-spectrum views of one model")
+            command.add_argument("--spectrum-gpus", type=lambda value: value if value == "auto" else int(value),
+                                 choices=(1, 2, 4, "auto"),
+                                 help="CUDA devices per full-spectrum solve. Eligible multi-GPU batches default to auto.")
             command.add_argument("--also_row_block_sizes", default=None)
             command.add_argument("--delta_blocks", default="256")
             command.add_argument("--full_delta", action="store_true")
@@ -599,9 +658,19 @@ def main(argv: list[str], *, reader_factory=None, api=None, raise_worker_loss=Fa
         if args.command in ("manifest", "batch"):
             args.devices, args.workers = _execution_policy(getattr(args, "compute_device", "cpu"), args.workers)
             if args.command == "batch":
-                if args.spectrum_gpus > 1 and (args.tier != "full_weights" or args.workers != 1
-                                               or len(args.devices) < args.spectrum_gpus
-                                               or not args.devices[0].startswith("cuda:")):
+                cuda_spectra = args.tier == "full_weights" and args.devices[0].startswith("cuda:")
+                adaptive_allowed = cuda_spectra and not args.with_parent and args.no_parent_cache
+                if args.spectrum_gpus is None:
+                    args.spectrum_gpus = 1
+                    if adaptive_allowed and len(args.devices) > 1 and args.workers > 1 and not args.retry_denied:
+                        args.spectrum_gpus = "auto"
+                        # Fixed workers would only have used this prefix of the visible pool.
+                        args.devices = args.devices[:args.workers]
+                if args.spectrum_gpus == "auto":
+                    if not adaptive_allowed:
+                        raise ValueError("Adaptive spectra require full_weights, CUDA, --no-with_parent and --no-parent_cache")
+                elif args.spectrum_gpus > 1 and (not cuda_spectra or args.workers != 1
+                                                 or len(args.devices) < args.spectrum_gpus):
                     raise ValueError("Grouped spectra require one model worker and enough visible CUDA devices")
                 raw = args.also_row_block_sizes
                 if raw is None:

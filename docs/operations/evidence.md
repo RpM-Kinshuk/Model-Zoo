@@ -185,6 +185,23 @@ Batch runs compute declared-parent deltas on 256-row blocks by default. The
 full-matrix delta status is `not_computed`. Use `--delta_blocks 256,512` for additional measured heights,
 or `--full_delta` for lab validation (full deltas are never cached).
 
+Independent full-spectrum batches default to automatic GPU groups when the run
+has more than one assigned CUDA device and more than one model worker. The
+default uses at most as many visible GPUs as workers. Each model runs in its own
+process, and the dispatcher sizes its group using matrix and host-memory
+estimates. If host memory is unknown, it runs one model at a time.
+
+```bash
+python -m evidence.cli batch --models "$RUN/full_weights-models.csv" \
+  --manifests "$RUN/manifests" --measurement_mode full_weights --out "$RUN/full_weights" \
+  --compute_device cuda --no-with_parent --no-parent_cache
+```
+
+Use `--spectrum-gpus 1` for fixed workers, which avoid the fresh process startup
+on very small models. Explicit `--spectrum-gpus auto` selects from all assigned
+CUDA devices even with `--workers 1`. Runs with parent comparisons, a parent
+cache, or `--retry_denied` default to fixed workers.
+
 The private parent cache defaults to `$ZOO_DATA/cache/parent-blocks`, or
 `<out>/cache/parent-blocks`, with a 64 GiB LRU budget. Blocks keep their stored
 dtype; decoded and LoRA blocks use fp32. Declared bases, lab and anchor rows are
@@ -195,7 +212,7 @@ and eight seeded experts per layer. Explicit `--sketch_k`, `--all_experts` and
 `--no-all_experts` override this choice.
 
 To restore the former batch behavior, pass `--no-with_parent --no-parent_cache
---sketch_k 64 --no-all_experts --also_row_block_sizes none`.
+--sketch_k 64 --no-all_experts --also_row_block_sizes none --spectrum-gpus 1`.
 
 Resume with the same inputs, settings and output directories. Compatible outputs
 are skipped; temporary files are cleaned up. Denied identities stay skipped
