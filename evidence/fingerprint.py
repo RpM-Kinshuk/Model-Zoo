@@ -1,6 +1,6 @@
 """Bounded checkpoint fingerprints and collector-compatible full spectra."""
 
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from contextlib import nullcontext
@@ -64,12 +64,11 @@ _TORCH_DTYPES = {
 }
 
 
-def _bytes(tensor):
-    return tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
-
-
 def _block_hash(tensor, dtype):
-    return hashlib.sha256(b"evidence-block-v1\0" + dtype.encode("ascii") + b"\0" + _bytes(tensor)).hexdigest()
+    digest = hashlib.sha256(b"evidence-block-v1\0" + dtype.encode("ascii") + b"\0")
+    raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
+    digest.update(raw)
+    return digest.hexdigest()
 
 
 def _atomic_path(path):
@@ -623,9 +622,31 @@ def _metadata(identity, parent, k, height, stats, elapsed):
 
 def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cache,
                         heights, records, spectra, manifest, device, window, max_bytes,
-                        delta_blocks, full_delta, cache_self):
+                        delta_blocks, full_delta, cache_self, profile=None):
     groups = [list(group) for _, group in groupby(
         sorted(views, key=lambda view: (view.sources, view.name)), key=lambda view: view.sources)]
+
+    def timed(key, call, *args):
+        if profile is None:
+            return call(*args)
+        started = time.perf_counter()
+        try:
+            return call(*args)
+        finally:
+            profile[key] += time.perf_counter() - started
+
+    def move_to_device(tensor, target):
+        if profile is None or target.type != "cuda" or tensor.device.type != "cpu":
+            return _to_compute(tensor, target)
+        started = time.perf_counter()
+        moved = _to_compute(tensor, target)
+        elapsed = time.perf_counter() - started
+        if profile["copy_calls"] == 0:
+            profile["first_copy_seconds"] = elapsed
+        profile["copy_calls"] += 1
+        profile["copy_bytes"] += tensor.numel() * tensor.element_size()
+        profile["copy_seconds"] += elapsed
+        return moved
 
     def parent_requests(group):
         if parent_sources is None:
@@ -679,7 +700,8 @@ def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cac
         source_bytes = sum(sources.entries[n].end - sources.entries[n].start for n in view.sources)
         size = 2 * source_bytes + 4 * decoded + 3 * max(rows, cols) * SKETCH_K_MAX * 8
         spectra.reserve(size)
-        cpu_full, stored_full, factors_full = sources.block(view, (0, rows), full)
+        host_started = time.perf_counter() if profile is not None else None
+        cpu_full, stored_full, factors_full = timed("decode_seconds", sources.block, view, (0, rows), full)
         blocks = []
         dtype = sources.entries[view.sources[0]].dtype
         for height, result in records.items():
@@ -691,10 +713,12 @@ def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cac
                 block = cpu_full[lo:hi]
                 stored = stored_full[lo:hi] if stored_full is not None else None
             else:
-                block, stored, _ = sources.block(view, bounds, full)
-            digest = result.claim(view, bounds, stored, block, dtype)
+                block, stored, _ = timed("decode_seconds", sources.block, view, bounds, full)
+            digest = timed("block_hash_seconds", result.claim, view, bounds, stored, block, dtype)
             if digest is not None:
                 blocks.append((result, height, bounds, block, digest))
+        if profile is not None:
+            profile["decode_and_hash_seconds"] += time.perf_counter() - host_started
         if not blocks:
             return
         conv_weight = None
@@ -713,16 +737,22 @@ def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cac
                     if height is not None and resident is not None:
                         weight = resident[bounds[0]:bounds[1]]
                     else:
-                        weight = _to_compute(block, target)
+                        weight = move_to_device(block, target)
                     if height is None and target == assigned and view.decode == "plain" and view.geometry != "lora_product":
                         resident = weight
                     factors = None
                     if factors_full is not None and height is not None:
                         lo, hi = bounds
-                        factors = tuple(_to_compute(f, target) for f in (factors_full[0][lo:hi], factors_full[1]))
-                    output.append((result, result.measure(view, bounds, weight, factors, _no_delta(), digest)))
+                        factors = tuple(move_to_device(f, target) for f in (factors_full[0][lo:hi], factors_full[1]))
+                    record = timed("sketch_and_row_seconds", result.measure, view, bounds, weight,
+                                   factors, _no_delta(), digest)
+                    output.append((result, record))
                     if height is None:
-                        spectrum = spectra.writer.measure(view.name, conv_weight if conv_weight is not None else weight, assigned)
+                        source = conv_weight if conv_weight is not None else weight
+                        spectrum = timed("full_spectrum_seconds", spectra.writer.measure, view.name, source, assigned)
+                        if profile is not None:
+                            profile["spectra"] += 1
+                            profile["spectra_received_cpu"] += int(source.device.type == "cpu")
             return output, spectrum
 
         def commit(measurement):
@@ -730,7 +760,7 @@ def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cac
             for result, record in output:
                 result.records.append(record)
             if spectrum is not None:
-                spectra.writer.write_measurement(view.name, spectrum)
+                timed("spectrum_write_seconds", spectra.writer.write_measurement, view.name, spectrum)
 
         spectra.submit_layer(size, calculate, commit)
 
@@ -793,7 +823,7 @@ def _measure_prefetched(views, sources, parent_sources, parent_views, parent_cac
     try:
         while True:
             try:
-                group, payload = loader.next()
+                group, payload = timed("source_wait_seconds", loader.next)
             except StopIteration:
                 break
             measure(group, payload)
@@ -905,12 +935,18 @@ def fingerprint_model(manifest: dict, reader: HubReader, tier: str, out_dir: Pat
                         and parent_sources is None and parent_cache is None):
                     group_devices = (device,)
                 group = _SpectrumGroup(spectra, group_devices, 8 * prefetch_bytes) if group_devices else None
+                profile_slot = os.environ.get("ZOO_VOYAGER_LAYER_PROFILE_SLOT", "")
+                profile = (Counter() if profile_slot.isascii() and profile_slot.isdecimal() and device.type == "cuda"
+                           and len(group_devices) == 1 and parent_sources is None and parent_cache is None else None)
                 try:
                     _measure_prefetched(views, sources, parent_sources, parent_views, parent_cache,
                                         heights, records, group or spectra, manifest, device, window, prefetch_bytes,
-                                        delta_blocks, full_delta, cache_self)
+                                        delta_blocks, full_delta, cache_self, profile)
                     if group:
                         group.finish()
+                    if profile is not None:
+                        print(json.dumps(dict(layer_profile=dict(profile), slot=int(profile_slot),
+                                              elapsed_seconds=round(time.monotonic() - started, 3))), flush=True)
                 finally:
                     if group:
                         group.close()

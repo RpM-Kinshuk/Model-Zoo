@@ -141,6 +141,18 @@ def test_block_hash_distinguishes_stored_dtype(tmp_path):
     assert a.names == b.names == ["weight"]
     assert a.sha256[0] != b.sha256[0]  # Equal bytes encode 1.0 versus 1.875.
 
+@pytest.mark.parametrize(("dtype", "tag"), [(torch.float32, "F32"), (torch.float16, "F16"), (torch.bfloat16, "BF16")])
+def test_block_hash_keeps_canonical_bytes_for_strided_views(dtype, tag):
+    import hashlib
+    from evidence.fingerprint import _block_hash
+
+    view = torch.arange(90, dtype=torch.float32).reshape(9, 10).to(dtype).T[1::2, 2:]
+    assert not view.is_contiguous()
+    raw = view.contiguous().view(torch.uint8).numpy().tobytes()
+    expected = hashlib.sha256(b"evidence-block-v1\0" + tag.encode("ascii") + b"\0" + raw)
+    assert _block_hash(view, tag) == expected.hexdigest()
+
+
 def test_atomic_write_leaves_no_partial_file(local_manifest, tmp_path, monkeypatch):
     monkeypatch.setattr("evidence.fingerprint.two_sided_sketch", Mock(side_effect=RuntimeError))
     with pytest.raises(RuntimeError):
@@ -315,7 +327,8 @@ def test_full_weights_records_default_cpu_spectrum_device(local_manifest, tmp_pa
         assert handle.attrs["compute_device"] == "cpu"
 
 
-def test_full_weights_forwards_cuda_device_only_to_spectrum_collector(local_manifest, tmp_path, monkeypatch):
+def test_full_weights_forwards_cuda_device_only_to_spectrum_collector(local_manifest, tmp_path, monkeypatch, capsys):
+    import json
     from threading import current_thread
     import evidence.fingerprint as module
 
@@ -334,9 +347,15 @@ def test_full_weights_forwards_cuda_device_only_to_spectrum_collector(local_mani
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(module, "compute_esd_for_weight", simulated_cuda)
     monkeypatch.setattr(module, "_to_compute", lambda tensor, device: tensor)
+    monkeypatch.setenv("ZOO_VOYAGER_LAYER_PROFILE_SLOT", "42")
     path = fingerprint_model(local_manifest, HubReader(), "full_weights", tmp_path,
                              compute_device="cuda:1", also_row_block_sizes=(256,))
     assert devices and set(devices) == {1}
+    report = json.loads(capsys.readouterr().out)
+    assert report["slot"] == 42 and report["elapsed_seconds"] >= 0
+    phases = report["layer_profile"]
+    assert phases["spectra"] == len(devices) and phases["copy_calls"] >= len(devices)
+    assert phases["copy_bytes"] > 0 and phases["copy_seconds"] >= phases["first_copy_seconds"] >= 0
     with h5py.File(path.with_name(path.name.replace(".fingerprint.safetensors", ".spectra.h5"))) as handle:
         assert handle.attrs["compute_device"] == "cuda:1"
 
