@@ -37,9 +37,9 @@ def estimate(manifest, devices, *, all_experts=False):
         minimum = max(minimum, budget)
     axis = max((max(v.matrix_shape) for v in views), default=0)
     source = max((sum(entries[n].end - entries[n].start for n in v.sources) for v in views), default=0)
-    # Operator/cache, decoded source, prefetched blocks, and QR scratch. A grouped
-    # solve can also keep up to 4 GiB of independent spectrum inputs queued.
-    host_peak = 6*GIB + 3*axis*SKETCH_K_MAX*8 + 2*source + 3*biggest + (4*GIB if width > 1 else 0)
+    # Operator/cache, decoded source, prefetched blocks, and QR scratch. The
+    # spectrum pipeline can also keep up to 4 GiB of inputs queued on any width.
+    host_peak = 10*GIB + 3*axis*SKETCH_K_MAX*8 + 2*source + 3*biggest
     return Resources(width, 2*GIB + minimum, 2*GIB + 20*biggest, host_peak)
 
 

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -12,7 +13,9 @@ from evidence.hub import HubReader
 from evidence.sketch import sketch_cosine
 
 
-def test_grouped_spectra_keep_native_fingerprints_and_layer_order(local_manifest, tmp_path, monkeypatch):
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("manifest_fixture", ["local_manifest", "lora_manifest"])
+def test_grouped_spectra_keep_native_fingerprints_and_layer_order(manifest_fixture, workers, request, tmp_path, monkeypatch):
     from threading import current_thread
     from evidence.fingerprint import _Spectra, _Records
 
@@ -29,13 +32,15 @@ def test_grouped_spectra_keep_native_fingerprints_and_layer_order(local_manifest
         threads[name] = current_thread().name
         return original(self, name, weight, device)
 
+    manifest = request.getfixturevalue(manifest_fixture)
     kwargs = dict(also_row_block_sizes=(256,), prefetch_groups=1)
-    baseline = fingerprint_model(local_manifest, HubReader(), "full_weights", tmp_path / "single", **kwargs)
+    baseline = fingerprint_model(manifest, HubReader(), "full_weights", tmp_path / "single", **kwargs)
     monkeypatch.setattr(_Spectra, "measure", observe)
     monkeypatch.setattr(_Records, "measure", observe_record)
-    grouped = fingerprint_model(local_manifest, HubReader(), "full_weights", tmp_path / "group",
-                                spectrum_devices=("cpu", "cpu"), **kwargs)
-    assert len(set(threads.values())) == 2
+    grouped = fingerprint_model(manifest, HubReader(), "full_weights", tmp_path / "group",
+                                spectrum_devices=("cpu",) * workers, **kwargs)
+    assert len(set(threads.values())) == min(workers, len(threads))
+    assert threads and all(thread.startswith("spectrum-") for thread in threads.values())
     assert all(tiers[(name, "full_weights")] == worker for name, worker in threads.items())
     assert all(tiers.get((name, "row_blocks"), worker) == worker for name, worker in threads.items())
     for single, shared in ((baseline, grouped),
@@ -43,11 +48,23 @@ def test_grouped_spectra_keep_native_fingerprints_and_layer_order(local_manifest
                             next(grouped.parent.glob("*.row_blocks.fingerprint.safetensors")))):
         before, after = load_fingerprint(single), load_fingerprint(shared)
         assert before.names == after.names and before.coverage == after.coverage
+        assert before.sha256 == after.sha256
+        np.testing.assert_array_equal(before.shape, after.shape)
         np.testing.assert_array_equal(before.rows, after.rows)
         np.testing.assert_allclose(before.sketch, after.sketch, atol=1e-6)
+        for a, b in zip(before.spectra, after.spectra):
+            np.testing.assert_allclose(a, b, atol=1e-6)
     with h5py.File(next(baseline.parent.glob("*.spectra.h5"))) as first, \
             h5py.File(next(grouped.parent.glob("*.spectra.h5"))) as second:
-        assert first["layers/longname"].asstr()[:].tolist() == second["layers/longname"].asstr()[:].tolist()
+        assert dict(first.attrs) == dict(second.attrs)
+        assert list(first["layers"]) == list(second["layers"])
+        for name, column in first["layers"].items():
+            other = second["layers"][name]
+            assert column.dtype == other.dtype
+            if h5py.check_string_dtype(column.dtype):
+                np.testing.assert_array_equal(column[:], other[:])
+            else:
+                np.testing.assert_allclose(column[:], other[:], atol=1e-6)
         for a, b in zip(first["eigs"], second["eigs"]):
             np.testing.assert_allclose(a, b, atol=1e-6)
 
@@ -299,6 +316,7 @@ def test_full_weights_records_default_cpu_spectrum_device(local_manifest, tmp_pa
 
 
 def test_full_weights_forwards_cuda_device_only_to_spectrum_collector(local_manifest, tmp_path, monkeypatch):
+    from threading import current_thread
     import evidence.fingerprint as module
 
     collector = module.compute_esd_for_weight
@@ -306,12 +324,14 @@ def test_full_weights_forwards_cuda_device_only_to_spectrum_collector(local_mani
 
     def simulated_cuda(*args):
         assert args[1].device.type == "cpu"
+        assert current_thread().name.startswith("spectrum-")
         devices.append(args[10])
         result = collector(*args[:10], None, *args[11:])
         return dict(result, compute_device=f"cuda:{args[10]}")
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(module, "compute_esd_for_weight", simulated_cuda)
     monkeypatch.setattr(module, "_to_compute", lambda tensor, device: tensor)
     path = fingerprint_model(local_manifest, HubReader(), "full_weights", tmp_path,
@@ -436,20 +456,21 @@ def test_invalid_prefetch_options_leave_no_output(local_manifest, tmp_path, opti
     assert not (tmp_path / "invalid").exists()
 
 
+@pytest.mark.parametrize("prefetch_groups", [0, 2])
 def test_full_cpu_workspace_fallback_keeps_small_companions_on_cuda(
-        local_manifest, tmp_path, monkeypatch):
+        prefetch_groups, local_manifest, tmp_path, monkeypatch):
     import evidence.fingerprint as module
 
-    collector, add = module.compute_esd_for_weight, module._Records.add
+    collector, measure = module.compute_esd_for_weight, module._Records.measure
     transferred, measured = {}, []
 
     def simulated_transfer(tensor, device):
         transferred[id(tensor)] = torch.device(device)
         return tensor
 
-    def record(self, view, bounds, block, *args, **kwargs):
+    def record(self, view, bounds, block, *args):
         measured.append((self.tier, block.shape[0], transferred.get(id(block))))
-        return add(self, view, bounds, block, *args, **kwargs)
+        return measure(self, view, bounds, block, *args)
 
     def simulated_spectrum(*args):
         result = collector(*args[:10], None, *args[11:])
@@ -457,12 +478,14 @@ def test_full_cpu_workspace_fallback_keeps_small_companions_on_cuda(
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(module, "_view_device", lambda block, device: torch.device("cpu"))
     monkeypatch.setattr(module, "_to_compute", simulated_transfer)
-    monkeypatch.setattr(module._Records, "add", record)
+    monkeypatch.setattr(module._Records, "measure", record)
     monkeypatch.setattr(module, "compute_esd_for_weight", simulated_spectrum)
     fingerprint_model(local_manifest, HubReader(), "full_weights", tmp_path,
-                      compute_device="cuda:0", also_row_block_sizes=(128, 256, 512))
+                      compute_device="cuda:0", also_row_block_sizes=(128, 256, 512),
+                      prefetch_groups=prefetch_groups)
     assert measured
     assert all(device == torch.device("cpu") for tier, _, device in measured if tier == "full_weights")
     companions = [(rows, device) for tier, rows, device in measured if tier != "full_weights"]

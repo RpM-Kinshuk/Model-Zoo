@@ -900,7 +900,11 @@ def fingerprint_model(manifest: dict, reader: HubReader, tier: str, out_dir: Pat
                     spectra = _Spectra(out_dir / f"{safe}.full_weights.spectra.h5", device)
             records = {height: _Records(coverage, sketch_k, "full_weights" if height is None else ("row_blocks" if height == ROW_BLOCK else f"row_blocks_{height}")) for height in heights}
             if tier == "full_weights" and (device.type == "cuda" or window or group_devices):
-                group = _SpectrumGroup(spectra, group_devices, 8 * prefetch_bytes) if len(group_devices) > 1 else None
+                # A single CUDA solver can overlap host preparation and writes with its next layer.
+                if (not group_devices and device.type == "cuda" and window == 2 and spectra is not None
+                        and parent_sources is None and parent_cache is None):
+                    group_devices = (device,)
+                group = _SpectrumGroup(spectra, group_devices, 8 * prefetch_bytes) if group_devices else None
                 try:
                     _measure_prefetched(views, sources, parent_sources, parent_views, parent_cache,
                                         heights, records, group or spectra, manifest, device, window, prefetch_bytes,

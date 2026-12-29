@@ -26,7 +26,8 @@ def write_gguf(path, weights, *, split=0, quantize=False):
     writer.close()
 
 
-def test_gguf_tensor_ranges_feed_native_spectra_and_row_blocks(tmp_path):
+@pytest.mark.parametrize("spectrum_devices", [(), ("cpu",)])
+def test_gguf_tensor_ranges_feed_native_spectra_and_row_blocks(tmp_path, spectrum_devices):
     model = tmp_path / "source"
     model.mkdir()
     weight = np.random.default_rng(5).standard_normal((320, 32), dtype=np.float32)
@@ -42,7 +43,8 @@ def test_gguf_tensor_ranges_feed_native_spectra_and_row_blocks(tmp_path):
     assert manifest["params_by_dtype"] == {"Q8_0": weight.size}
 
     output = tmp_path / "out"
-    full = fingerprint_model(manifest, reader, "full_weights", output, also_row_block_sizes=(256,))
+    full = fingerprint_model(manifest, reader, "full_weights", output, also_row_block_sizes=(256,),
+                             spectrum_devices=spectrum_devices)
     row, = output.glob("*.row_blocks.fingerprint.safetensors")
     fingerprint = load_fingerprint_views(row)
     assert fingerprint.names == [name]
