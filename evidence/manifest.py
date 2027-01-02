@@ -431,7 +431,18 @@ def build_manifest(repo_id: str, revision: str, reader: HubReader, api) -> dict:
             if "model_index.json" in names and folder != ".":
                 header = {f"{folder}/{key}": replace(entry, name=f"{folder}/{key}")
                           for key, entry in header.items()}
-            if entries.keys() & header.keys():
+            duplicate_names = entries.keys() & header.keys()
+            if duplicate_names:
+                original = entries[next(iter(duplicate_names))].file
+                digest = by_name[name].get("sha256") or ""
+                if (PurePosixPath(original).parent == PurePosixPath(name).parent
+                        and re.fullmatch(r"[a-f0-9]{64}", digest) and digest == by_name[original].get("sha256")
+                        and by_name[original]["size"] == by_name[name]["size"]
+                        and len(header) == sum(entry.file == original for entry in entries.values())
+                        and all(entries.get(key) == replace(entry, file=original) for key, entry in header.items())):
+                    manifest["files"].remove(by_name[name])
+                    skipped.append(dict(filename=name, reason="byte_identical_duplicate"))
+                    continue
                 raise ValueError("Selected files contain duplicate tensor names")
             entries.update(header)
         views, coverage = plan_views(entries, manifest["config"], manifest["adapter_config"])

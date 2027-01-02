@@ -59,6 +59,24 @@ def test_manifest_rejects_unpinned(fake_api, fake_reader):
         build_manifest("org/m", "main", fake_reader, fake_api)
 
 
+def test_manifest_collapses_byte_identical_files_in_one_layout(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    first = tmp_path / "model.safetensors"
+    alias = tmp_path / "model_copy.safetensors"
+    save_file({"layer.weight": torch.ones(16, 16)}, first)
+    alias.write_bytes(first.read_bytes())
+    manifest = build_manifest(str(tmp_path), "local", HubReader(), None)
+    assert [item["filename"] for item in manifest["files"]] == [first.name]
+    assert manifest["skipped_files"] == [dict(filename=alias.name, reason="byte_identical_duplicate")]
+    assert [item["name"] for item in manifest["tensors"]] == ["layer.weight"]
+
+    save_file({"layer.weight": torch.zeros(16, 16)}, alias)
+    with pytest.raises(ValueError, match="duplicate tensor names"):
+        build_manifest(str(tmp_path), "local", HubReader(), None)
+
+
 def test_index_defines_nonstandard_shard_set(tiny_checkpoint):
     original = tiny_checkpoint / "model-00001-of-00002.safetensors"
     chosen = tiny_checkpoint / "selected.safetensors"
